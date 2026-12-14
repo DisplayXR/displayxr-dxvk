@@ -1287,9 +1287,10 @@ namespace dxvk {
 
     void resetQuery(
             VkQueryPool             queryPool,
-            uint32_t                queryId) {
+            uint32_t                queryId,
+            uint32_t                queryCount) {
       m_vkd->vkResetQueryPool(
-        m_vkd->device(), queryPool, queryId, 1);
+        m_vkd->device(), queryPool, queryId, queryCount);
     }
 
 

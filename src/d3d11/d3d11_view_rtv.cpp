@@ -102,6 +102,13 @@ namespace dxvk {
     if (texture && texture->GetPlaneCount() > 1)
       viewInfo.aspects = vk::getPlaneAspect(GetPlaneSlice(pDesc));
 
+    // Stereo mode: a single-layer view on a stereo-tagged texture is
+    // the FULL view and covers both eye layers, so that multiview
+    // rendering reaches the right eye. Per-eye L/R views would derive
+    // from this key with layerIndex 0/1 and layerCount 1.
+    if (viewInfo.layerIndex == 0 && viewInfo.layerCount == 1)
+      viewInfo.layerCount = GetStereoLayerCount(texture);
+
     // Normalize view type so that we won't accidentally
     // bind 2D array views and 2D views at the same time
     if (viewInfo.layerCount == 1) {
@@ -109,6 +116,8 @@ namespace dxvk {
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_1D;
       if (viewInfo.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY)
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    } else if (viewInfo.viewType == VK_IMAGE_VIEW_TYPE_2D) {
+      viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     }
 
     // Populate view info struct
@@ -124,6 +133,20 @@ namespace dxvk {
     if (texture) {
       // Simply create view for existing image
       m_view = texture->GetImage()->createView(viewInfo);
+
+      // Stereo mode: per-eye single-layer views of the FULL view, used
+      // when a screen-space draw is replayed once per eye. Single-layer
+      // views are 2D by the normalization rule above.
+      if (texture->IsStereo() && viewInfo.layerCount == 2u) {
+        for (uint32_t i = 0; i < m_layerViews.size(); i++) {
+          DxvkImageViewKey layerInfo = viewInfo;
+          layerInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+          layerInfo.layerIndex = i;
+          layerInfo.layerCount = 1u;
+
+          m_layerViews[i] = texture->GetImage()->createView(layerInfo);
+        }
+      }
     } else {
       // If we're creating a buffer RTV, we need to explicitly
       // create a 1D image that we can actually render to
@@ -178,6 +201,7 @@ namespace dxvk {
     m_resource = nullptr;
 
     m_view = nullptr;
+    m_layerViews = { };
   }
   
   

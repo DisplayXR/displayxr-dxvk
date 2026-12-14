@@ -39,6 +39,16 @@ namespace dxvk::env {
   }
 
 
+  bool getEnvSwitch(const char* name, bool fallback) {
+    std::string value = getEnvVar(name);
+
+    if (value.empty())
+      return fallback;
+
+    return value != "0";
+  }
+
+
   bool isWineVulkan() {
 #ifdef _WIN32
     return bool(::GetModuleHandleA("winevulkan.dll"));

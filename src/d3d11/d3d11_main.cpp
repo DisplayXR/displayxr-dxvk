@@ -8,10 +8,202 @@
 #include "d3d11_enums.h"
 #include "d3d11_interop.h"
 
+#ifdef _WIN32
+#include <cwctype>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#pragma intrinsic(_ReturnAddress)
+#define D3D11_CALLER_ADDRESS() _ReturnAddress()
+#else
+#define D3D11_CALLER_ADDRESS() __builtin_return_address(0)
+#endif
+#endif
+
 namespace dxvk {
   Logger Logger::s_instance("d3d11.log");
+
+#ifdef _WIN32
+  /* The D3D12 route puts this d3d11.dll next to the game so the game's own
+   * D3D11 side device (created on a DXVK adapter) works: the native d3d11
+   * crashes on a DXVK adapter. System components then resolve d3d11 by base
+   * name and land here too: NVIDIA's Vulkan ICD, while presenting, loads
+   * Ansel (NvCamera64, driver store), which creates a D3D11 device; on DXVK
+   * that device starts its own Vulkan device inside the ICD's present and
+   * deadlocks on the ICD lock. Such callers are forwarded to the real system
+   * d3d11.dll, as dxgi does for dxgi. A call that passes a DXVK adapter is
+   * never forwarded. d3d11.forwardSystemCallers. */
+  static bool isD3D11ForwardingEnabled() {
+    static const bool s_enabled = [] {
+      Config config = Config::getUserConfig();
+      config.merge(Config::getAppConfig(env::getExePath()));
+      return config.getOption<bool>("d3d11.forwardSystemCallers", true);
+    }();
+    return s_enabled;
+  }
+
+  static std::wstring d3d11ToLower(std::wstring s) {
+    for (auto& c : s)
+      c = wchar_t(std::towlower(c));
+    return s;
+  }
+
+  static std::wstring d3d11ModulePath(HMODULE module) {
+    std::wstring path(MAX_PATH, L'\0');
+
+    for (;;) {
+      DWORD len = GetModuleFileNameW(module, path.data(), DWORD(path.size()));
+
+      if (!len)
+        return std::wstring();
+
+      if (len < path.size()) {
+        path.resize(len);
+        return path;
+      }
+
+      path.resize(path.size() * 2);
+    }
+  }
+
+  static HMODULE d3d11OwnModule() {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+      | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+      reinterpret_cast<LPCWSTR>(&d3d11OwnModule), &module);
+    return module;
+  }
+
+  static HMODULE getSystemD3D11() {
+    static const HMODULE s_module = [] () -> HMODULE {
+      std::wstring path(MAX_PATH, L'\0');
+      UINT len = GetSystemDirectoryW(path.data(), UINT(path.size()));
+
+      if (!len || len >= path.size())
+        return nullptr;
+
+      path.resize(len);
+      path += L"\\d3d11.dll";
+
+      HMODULE module = LoadLibraryExW(path.c_str(), nullptr, 0);
+
+      if (!module) {
+        Logger::err(str::format("D3D11: Failed to load system d3d11: ", str::fromws(path.c_str())));
+        return nullptr;
+      }
+
+      if (module == d3d11OwnModule()) {
+        Logger::err("D3D11: System d3d11 resolved to this module, not forwarding");
+        return nullptr;
+      }
+
+      Logger::info(str::format("D3D11: Loaded system d3d11 for system callers: ", str::fromws(path.c_str())));
+      return module;
+    }();
+
+    return s_module;
+  }
+
+  static bool d3d11IsSystemPath(const std::wstring& lowerPath) {
+    static const std::vector<std::wstring> s_prefixes = [] {
+      std::vector<std::wstring> result;
+      std::wstring dir(MAX_PATH, L'\0');
+
+      UINT len = GetSystemDirectoryW(dir.data(), UINT(dir.size()));
+
+      if (len && len < dir.size())
+        result.push_back(d3d11ToLower(dir.substr(0, len)) + L"\\");
+
+      len = GetSystemWow64DirectoryW(dir.data(), UINT(dir.size()));
+
+      if (len && len < dir.size())
+        result.push_back(d3d11ToLower(dir.substr(0, len)) + L"\\");
+
+      return result;
+    }();
+
+    for (const auto& prefix : s_prefixes) {
+      if (lowerPath.compare(0, prefix.size(), prefix) == 0)
+        return true;
+    }
+
+    return lowerPath.find(L"\\driverstore\\") != std::wstring::npos;
+  }
+
+  /* The system d3d11 export to call instead, or null to stay on DXVK. */
+  template<typename Fn>
+  static Fn getD3D11ForwardProc(void* returnAddress, IUnknown* pAdapter, const char* name) {
+    if (!isD3D11ForwardingEnabled())
+      return nullptr;
+
+    if (pAdapter) {
+      Com<IDXGIDXVKAdapter> dxvkAdapter;
+
+      if (SUCCEEDED(pAdapter->QueryInterface(__uuidof(IDXGIDXVKAdapter), reinterpret_cast<void**>(&dxvkAdapter))))
+        return nullptr;
+    }
+
+    HMODULE caller = nullptr;
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+          | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(returnAddress), &caller) || !caller)
+      return nullptr;
+
+    if (caller == d3d11OwnModule())
+      return nullptr;
+
+    static std::mutex s_mutex;
+    static std::unordered_set<HMODULE> s_forwarded;
+    static std::unordered_set<HMODULE> s_kept;
+
+    HMODULE system = nullptr;
+
+    {
+      std::lock_guard lock(s_mutex);
+
+      if (s_kept.count(caller))
+        return nullptr;
+
+      if (!s_forwarded.count(caller)) {
+        std::wstring path = d3d11ModulePath(caller);
+
+        if (path.empty() || !d3d11IsSystemPath(d3d11ToLower(path))) {
+          s_kept.insert(caller);
+          return nullptr;
+        }
+
+        system = getSystemD3D11();
+
+        if (!system || caller == system) {
+          s_kept.insert(caller);
+          return nullptr;
+        }
+
+        s_forwarded.insert(caller);
+        Logger::info(str::format("D3D11: Forwarding system caller to system d3d11: ", str::fromws(path.c_str())));
+      }
+    }
+
+    system = getSystemD3D11();
+
+    if (!system)
+      return nullptr;
+
+    auto proc = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(system, name)));
+
+    if (!proc)
+      Logger::err(str::format("D3D11: System d3d11 lacks ", name, ", not forwarding"));
+
+    return proc;
+  }
+#endif
 }
-  
+
 extern "C" {
   using namespace dxvk;
   
@@ -229,6 +421,12 @@ extern "C" {
             UINT                SDKVersion,
             ID3D11Device**      ppDevice,
             D3D_FEATURE_LEVEL*  pFeatureLevel) {
+#ifdef _WIN32
+    using PFN = HRESULT (__stdcall *)(IDXGIFactory*, IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+      const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*);
+    if (auto fn = getD3D11ForwardProc<PFN>(D3D11_CALLER_ADDRESS(), pAdapter, "D3D11CoreCreateDevice"))
+      return fn(pFactory, pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel);
+#endif
     return D3D11InternalCreateDeviceAndSwapChain(
       pAdapter, DriverType, Software, Flags,
       pFeatureLevels, FeatureLevels, SDKVersion,
@@ -248,6 +446,12 @@ extern "C" {
           ID3D11Device**        ppDevice,
           D3D_FEATURE_LEVEL*    pFeatureLevel,
           ID3D11DeviceContext** ppImmediateContext) {
+#ifdef _WIN32
+    using PFN = HRESULT (__stdcall *)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+      const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+    if (auto fn = getD3D11ForwardProc<PFN>(D3D11_CALLER_ADDRESS(), pAdapter, "D3D11CreateDevice"))
+      return fn(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
+#endif
     return D3D11InternalCreateDeviceAndSwapChain(
       pAdapter, DriverType, Software, Flags,
       pFeatureLevels, FeatureLevels, SDKVersion,
@@ -269,6 +473,14 @@ extern "C" {
           ID3D11Device**        ppDevice,
           D3D_FEATURE_LEVEL*    pFeatureLevel,
           ID3D11DeviceContext** ppImmediateContext) {
+#ifdef _WIN32
+    using PFN = HRESULT (__stdcall *)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+      const D3D_FEATURE_LEVEL*, UINT, UINT, const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**,
+      ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+    if (auto fn = getD3D11ForwardProc<PFN>(D3D11_CALLER_ADDRESS(), pAdapter, "D3D11CreateDeviceAndSwapChain"))
+      return fn(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
+        pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+#endif
     return D3D11InternalCreateDeviceAndSwapChain(
       pAdapter, DriverType, Software, Flags,
       pFeatureLevels, FeatureLevels, SDKVersion,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "../dxvk/dxvk_device.h"
 
 #include "../d3d10/d3d10_view_srv.h"
@@ -56,9 +58,37 @@ namespace dxvk {
     Rc<DxvkBufferView> GetBufferView() const {
       return m_bufferView;
     }
+
+    /// The resource the view was created on (no reference taken)
+    ID3D11Resource* GetResourcePtr() const {
+      return m_resource;
+    }
     
     Rc<DxvkImageView> GetImageView() const {
       return m_imageView;
+    }
+
+    /**
+     * \brief Checks whether the view is on a stereo-tagged texture
+     *
+     * If so, \ref GetImageView only covers the left eye (layer 0)
+     * and per-eye views are available through \ref GetLayerView.
+     * \returns \c true if per-eye layer views exist
+     */
+    bool IsStereo() const {
+      return m_layerViews[1] != nullptr;
+    }
+
+    /**
+     * \brief Retrieves per-eye layer view
+     *
+     * On a stereo-tagged texture, returns the single-layer view of
+     * the given eye layer. Otherwise returns the regular view.
+     * \param [in] Layer Eye layer, 0 = left, 1 = right
+     * \returns Image view covering only that layer
+     */
+    Rc<DxvkImageView> GetLayerView(uint32_t Layer) const {
+      return m_layerViews[Layer] != nullptr ? m_layerViews[Layer] : m_imageView;
     }
 
     D3D10ShaderResourceView* GetD3D10Iface() {
@@ -88,6 +118,8 @@ namespace dxvk {
     Rc<DxvkBufferView>                m_bufferView;
     Rc<DxvkImageView>                 m_imageView;
     D3D10ShaderResourceView           m_d3d10;
+
+    std::array<Rc<DxvkImageView>, 2>  m_layerViews = { };
 
     D3DDestructionNotifier            m_destructionNotifier;
 

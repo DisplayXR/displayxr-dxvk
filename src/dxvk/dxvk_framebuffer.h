@@ -221,9 +221,12 @@ namespace dxvk {
 
     /**
      * \brief Generates render target state
+     *
+     * \param [in] viewMask Multiview view mask of the render
+     *    pass instance, or 0 if multiview is not used
      * \returns Render target state info
      */
-    DxvkRtInfo getRtInfo() const;
+    DxvkRtInfo getRtInfo(uint32_t viewMask = 0u) const;
 
   private:
 

@@ -1,5 +1,10 @@
+#include <algorithm>
 #include "d3d11_cmdlist.h"
 #include "d3d11_context_imm.h"
+#include "d3d11_stereo_cbscan.h"
+#include "d3d11_stereo_viewcb.h"
+
+#include "../util/util_env.h"
 #include "d3d11_device.h"
 #include "d3d11_fence.h"
 #include "d3d11_texture.h"
@@ -311,6 +316,42 @@ namespace dxvk {
   void STDMETHODCALLTYPE D3D11ImmediateContext::Unmap(
           ID3D11Resource*             pResource,
           UINT                        Subresource) {
+    if (unlikely(!m_cbScanMaps.empty())) {
+      for (size_t i = 0; i < m_cbScanMaps.size(); i++) {
+        CbScanMap map = m_cbScanMaps[i];
+
+        if (static_cast<ID3D11Resource*>(map.buffer) != pResource)
+          continue;
+
+        uint32_t size = map.buffer->Desc()->ByteWidth;
+        stereoCbScan(map.buffer, size, 0, map.ptr, size, "map");
+
+        if (StereoViewCbEnabled()) {
+          D3D10DeviceLock lock = LockContext();
+          // Mapped memory can be uncached: the by-value screen-space scan
+          // reads all of it, so it only runs here on request (diagnostic)
+          static const bool scanMaps = env::getEnvVar("DXVK_STEREO_VIEWCB_SCREEN_MAP") == "1";
+
+          if (unlikely(scanMaps) && unlikely(m_parent->GetOptions()->stereoStats)) {
+            // Split the cost: reading the mapped memory back vs matching
+            auto t0 = dxvk::high_resolution_clock::now();
+            m_stereoMapCopy.resize(size);
+            std::memcpy(m_stereoMapCopy.data(), map.ptr, size);
+            auto t1 = dxvk::high_resolution_clock::now();
+            m_stereoMapCopyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+            m_stereoMapBytes += size;
+            UpdateStereoViewCb(map.buffer, m_stereoMapCopy.data(), size, true, true);
+          } else {
+            UpdateStereoViewCb(map.buffer, map.ptr, size, scanMaps, true);
+          }
+        }
+
+        m_cbScanMaps[i] = m_cbScanMaps[m_cbScanMaps.size() - 1];
+        m_cbScanMaps.pop_back();
+        break;
+      }
+    }
+
     // Since it is very uncommon for images to be mapped compared
     // to buffers, we count the currently mapped images in order
     // to avoid a virtual method call in the common case.
@@ -322,6 +363,134 @@ namespace dxvk {
         D3D10DeviceLock lock = LockContext();
         UnmapImage(GetCommonTexture(pResource), Subresource);
       }
+    }
+  }
+
+
+  bool D3D11ImmediateContext::StereoViewCbEnabled() {
+    static int enabled = -1;
+
+    if (unlikely(enabled < 0)) {
+      enabled = m_parent->GetOptions()->stereo && m_parent->GetOptions()->stereoViewCb;
+
+      if (enabled) {
+        Logger::info("D3D11: stereo: option A enabled, view uniform buffers are patched per eye");
+
+        bool screen = m_parent->GetOptions()->stereoViewCbScreen;
+        stereoViewCbSetScreenMatrices(screen);
+        Logger::info(str::format("D3D11: stereo: option A screen-space matrices (shadow projection) ",
+          screen ? "patched" : "left mono", " (d3d11.stereoViewCbScreen)"));
+
+        bool spot = m_parent->GetOptions()->stereoViewCbScreenSpot;
+        stereoViewCbSetScreenSpot(spot);
+        if (screen) {
+          Logger::info(str::format("D3D11: stereo: option A spot (perspective) shadow matrices ",
+            spot ? "patched" : "left mono", " (d3d11.stereoViewCbScreenSpot)"));
+        }
+
+        bool structure = m_parent->GetOptions()->stereoViewCbStructure;
+        stereoViewCbSetStructure(structure);
+        if (structure)
+          Logger::info("D3D11: stereo: option A structure profile on (d3d11.stereoViewCbStructure)");
+      }
+    }
+
+    return enabled == 1;
+  }
+
+
+  void D3D11ImmediateContext::UpdateStereoViewCbFromUpdate(
+          D3D11Buffer*                pBuffer,
+          uint32_t                    Offset,
+          uint32_t                    Length,
+    const void*                       pData) {
+    if (!StereoViewCbEnabled())
+      return;
+
+    uint32_t size = pBuffer->Desc()->ByteWidth;
+
+    // UpdateSubresource of a whole constant buffer is an upload like a mapped
+    // one. A partial update leaves the eye copies stale, so drop them.
+    if (Offset == 0u && Length == size) {
+      UpdateStereoViewCb(pBuffer, pData, size, true, false);
+    } else {
+      m_stereoCbPartial++;
+
+      if (pBuffer->HasStereoEyeCopies()) {
+        pBuffer->SetStereoEyeCopiesValid(false);
+        m_stereoCbPartialDropped++;
+      }
+    }
+  }
+
+
+  void D3D11ImmediateContext::UpdateStereoViewCb(
+          D3D11Buffer*                pBuffer,
+    const void*                       pData,
+          uint32_t                    Size,
+          bool                        ScreenScan,
+          bool                        FromMap) {
+    int32_t profile;
+
+    if (unlikely(m_parent->GetOptions()->stereoStats)) {
+      auto t0 = dxvk::high_resolution_clock::now();
+      profile = stereoViewCbMatch(pData, Size, ScreenScan);
+      auto t1 = dxvk::high_resolution_clock::now();
+      m_stereoCbCalls++;
+      m_stereoCbBytes += Size;
+      m_stereoCbScanned += ScreenScan ? 1u : 0u;
+      uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+      m_stereoCbMatchNs += ns;
+      (FromMap ? m_stereoMapMatchNs : m_stereoUpdMatchNs) += ns;
+    } else {
+      profile = stereoViewCbMatch(pData, Size, ScreenScan);
+    }
+
+    if (profile < 0) {
+      pBuffer->SetStereoEyeCopiesValid(false);
+      return;
+    }
+
+    m_stereoCbMatched++;
+
+    // Stereo parameters as pushed to the shaders for the next draws, so the
+    // patched matrices and the clip-space shift describe the same eyes.
+    const D3D11StereoPushData& params = m_stereoParams;
+
+    pBuffer->EnsureStereoEyeBuffers();
+    bool ok = true;
+
+    for (uint32_t eye = 0; eye < 2; eye++) {
+      auto eyeBuffer = pBuffer->GetStereoEyeBuffer(eye);
+      auto storage = eyeBuffer->allocateStorage(&m_allocationCache);
+
+      const D3D11StereoPushData& prev = m_stereoPrevParams;
+
+      D3D11StereoViewCbEye cur = { eye ? params.sepR : params.sepL, params.sepY,
+        params.mode, params.convergence, params.dc };
+      D3D11StereoViewCbEye before = { eye ? prev.sepR : prev.sepL, prev.sepY,
+        prev.mode, prev.convergence, prev.dc };
+
+      ok &= stereoViewCbPatch(profile, pData, Size, cur, before, storage->mapPtr());
+
+      EmitCs([
+        cBuffer  = std::move(eyeBuffer),
+        cStorage = std::move(storage)
+      ] (DxvkContext* ctx) mutable {
+        ctx->invalidateBuffer(cBuffer, std::move(cStorage));
+      });
+    }
+
+    pBuffer->SetStereoEyeCopiesValid(ok, stereoViewCbProfileShears(profile));
+
+    // First patch of each profile, then a running count every 4096 patches
+    static std::array<uint32_t, 8> counts = { };
+    uint32_t n = ++counts[std::min<uint32_t>(uint32_t(profile), counts.size() - 1u)];
+
+    if (unlikely(n == 1u || !(n & 4095u))) {
+      Logger::info(str::format("D3D11: stereo: option A view buffer patched (", stereoViewCbProfileName(profile),
+        ", ", Size, " bytes, #", n, ", sepL ", params.sepL, ", sepR ", params.sepR, ", sepY ", params.sepY,
+        ", mode ", params.mode, ", convergence ", params.convergence, ", ok ", ok ? 1 : 0, ")"));
     }
   }
 
@@ -342,6 +511,20 @@ namespace dxvk {
 
     VkDeviceSize bufferSize = pResource->Desc()->ByteWidth;
 
+    if (unlikely(Logger::logLevel() <= LogLevel::Debug)
+     && (pResource->Desc()->BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
+      // Constant-buffer upload trace: each (size, map type) once
+      static dxvk::mutex s_mutex;
+      static std::vector<std::pair<VkDeviceSize, uint32_t>> s_seen;
+      std::lock_guard<dxvk::mutex> lock(s_mutex);
+      auto key = std::make_pair(bufferSize, uint32_t(MapType));
+      if (s_seen.size() < 64u && std::find(s_seen.begin(), s_seen.end(), key) == s_seen.end()) {
+        s_seen.push_back(key);
+        Logger::debug(str::format("D3D11: constant buffer map: size ", bufferSize, " type ", uint32_t(MapType),
+          " usage ", uint32_t(pResource->Desc()->Usage), " bind ", pResource->Desc()->BindFlags));
+      }
+    }
+
     if (likely(MapType == D3D11_MAP_WRITE_DISCARD)) {
       // Allocate a new backing slice for the buffer and set
       // it as the 'new' mapped slice. This assumes that the
@@ -350,6 +533,21 @@ namespace dxvk {
       pMappedResource->pData      = bufferSlice->mapPtr();
       pMappedResource->RowPitch   = bufferSize;
       pMappedResource->DepthPitch = bufferSize;
+
+      if (unlikely(stereoCbScanEnabled() || StereoViewCbEnabled()) && (pResource->Desc()->BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
+        // A re-map before Unmap supersedes the earlier mapping
+        bool found = false;
+
+        for (auto& map : m_cbScanMaps) {
+          if (map.buffer == pResource) {
+            map.ptr = pMappedResource->pData;
+            found = true;
+          }
+        }
+
+        if (!found && m_cbScanMaps.size() < 64u)
+          m_cbScanMaps.push_back({ pResource, pMappedResource->pData });
+      }
       
       EmitCs([
         cBuffer      = pResource->GetBuffer(),
@@ -866,6 +1064,62 @@ namespace dxvk {
   }
   
   
+  void D3D11ImmediateContext::LogStereoStats(uint32_t Interval) {
+    if (unlikely(!g_stereoStatsOn.exchange(true))) {
+      // First present: start counting from here
+      m_stereoStatsPrev = m_device->getStatCounters();
+      m_stereoStatsFrames = 0u;
+      return;
+    }
+
+    if (++m_stereoStatsFrames < Interval)
+      return;
+
+    std::array<uint64_t, uint32_t(D3D11StereoStat::Count)> c = { };
+
+    for (uint32_t i = 0; i < c.size(); i++)
+      c[i] = g_stereoStats[i].exchange(0u, std::memory_order_relaxed);
+
+    DxvkStatCounters now = m_device->getStatCounters();
+    DxvkStatCounters d = now.diff(m_stereoStatsPrev);
+    m_stereoStatsPrev = now;
+
+    double n = double(m_stereoStatsFrames);
+    m_stereoStatsFrames = 0u;
+
+    auto avg = [n] (uint64_t v) { return str::format(uint64_t(double(v) / n + 0.5)); };
+    auto s = [&c] (D3D11StereoStat stat) { return c[uint32_t(stat)]; };
+
+    Logger::info(str::format("D3D11: stereo stats per frame (", uint32_t(n), " frames):",
+      " draws ", avg(s(D3D11StereoStat::Draws)),
+      " stereoRt ", avg(s(D3D11StereoStat::DrawsStereoTarget)),
+      " replayGeo ", avg(s(D3D11StereoStat::ReplayGeometry)),
+      " replayScreen ", avg(s(D3D11StereoStat::ReplayScreen)),
+      " replayViewCb ", avg(s(D3D11StereoStat::ReplayWithViewCb)),
+      " layered ", avg(s(D3D11StereoStat::ReplayLayered)),
+      " | dispatches ", avg(s(D3D11StereoStat::Dispatches)),
+      " stereoBound ", avg(s(D3D11StereoStat::DispatchesStereo)),
+      " replayDisp ", avg(s(D3D11StereoStat::ReplayDispatch)),
+      " replayDispReadOnly ", avg(s(D3D11StereoStat::ReplayDispatchReadOnly)),
+      " skipReadOnly ", avg(s(D3D11StereoStat::SkipDispatchReadOnly)),
+      " | vk draws ", avg(d.getCtr(DxvkStatCounter::CmdDrawCalls)),
+      " merged ", avg(d.getCtr(DxvkStatCounter::CmdDrawsMerged)),
+      " dispatches ", avg(d.getCtr(DxvkStatCounter::CmdDispatchCalls)),
+      " renderPasses ", avg(d.getCtr(DxvkStatCounter::CmdRenderPassCount)),
+      " barriers ", avg(d.getCtr(DxvkStatCounter::CmdBarrierCount)),
+      " submits ", avg(d.getCtr(DxvkStatCounter::QueueSubmitCount)),
+      " csChunks ", avg(d.getCtr(DxvkStatCounter::CsChunkCount)),
+      " | optionA uploads ", avg(m_stereoCbCalls), " KB ", avg(m_stereoCbBytes / 1024u), " scanned ", avg(m_stereoCbScanned),
+      " matched ", avg(m_stereoCbMatched), " partial ", avg(m_stereoCbPartial), " (dropped ", avg(m_stereoCbPartialDropped), ")",
+      " match us ", avg(m_stereoCbMatchNs / 1000u), " (update ", avg(m_stereoUpdMatchNs / 1000u),
+      ", map ", avg(m_stereoMapMatchNs / 1000u), ") map readback KB ", avg(m_stereoMapBytes / 1024u),
+      " us ", avg(m_stereoMapCopyNs / 1000u)));
+    m_stereoCbCalls = 0u; m_stereoCbBytes = 0u; m_stereoCbMatched = 0u; m_stereoCbMatchNs = 0u; m_stereoCbScanned = 0u;
+    m_stereoCbPartial = 0u; m_stereoCbPartialDropped = 0u; m_stereoUpdMatchNs = 0u; m_stereoMapMatchNs = 0u;
+    m_stereoMapBytes = 0u; m_stereoMapCopyNs = 0u;
+  }
+
+
   void D3D11ImmediateContext::EndFrame(
           Rc<DxvkLatencyTracker>      LatencyTracker) {
     D3D10DeviceLock lock = LockContext();
@@ -875,6 +1129,15 @@ namespace dxvk {
     // flush, so no state changes are allowed to happen there.
     SetDrawBuffers(nullptr, nullptr);
 
+    // Stereo mode: close the scene depth frame, so that the swap
+    // chain's stereo work for this present sees the frame just
+    // recorded through GetSceneDepthPick
+    if (unlikely(m_parent->GetOptions()->stereo))
+      RotateSceneDepthFrame();
+
+    if (unlikely(m_parent->GetOptions()->stereoStats))
+      LogStereoStats(m_parent->GetOptions()->stereoStats);
+
     EmitCs<false>([
       cTracker = std::move(LatencyTracker)
     ] (DxvkContext* ctx) {
@@ -882,6 +1145,46 @@ namespace dxvk {
 
       if (cTracker && cTracker->needsAutoMarkers())
         ctx->endLatencyTracking(cTracker);
+    });
+  }
+
+
+  void D3D11ImmediateContext::SetStereoParams(
+          float                       SepL,
+          float                       SepR,
+          float                       Convergence,
+          float                       SepY) {
+    // Record-time copy for the per-eye geometry replay, which
+    // restores these after its mono passes (D3D11StereoReplayState)
+    m_stereoParams.sepL = SepL;
+    m_stereoParams.sepR = SepR;
+    m_stereoParams.convergence = Convergence;
+    m_stereoParams.sepY = SepY;
+
+    // Same push as the constructor's; pushData is sticky context
+    // state, so one update covers every following draw. The whole
+    // block is pushed so that the plane set by SetStereoPlane survives.
+    EmitCs([
+      cPushData = m_stereoParams
+    ] (DxvkContext* ctx) {
+      ctx->pushData(VK_SHADER_STAGE_ALL_GRAPHICS,
+        D3D11StereoPushDataOffset, sizeof(cPushData), &cPushData);
+    });
+  }
+
+
+  void D3D11ImmediateContext::SetStereoPlane(
+          float                       Dc,
+          uint32_t                    Mode) {
+    // Record-time copy for the per-eye geometry replay, see SetStereoParams
+    m_stereoParams.dc = Dc;
+    m_stereoParams.mode = Mode;
+
+    EmitCs([
+      cPushData = m_stereoParams
+    ] (DxvkContext* ctx) {
+      ctx->pushData(VK_SHADER_STAGE_ALL_GRAPHICS,
+        D3D11StereoPushDataOffset, sizeof(cPushData), &cPushData);
     });
   }
 

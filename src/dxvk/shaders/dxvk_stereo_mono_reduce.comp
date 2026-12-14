@@ -1,0 +1,86 @@
+#version 460
+
+// Stereo fork (automatic 2D): reduces both eye layers of the back buffer to
+// the flat-picture detector's grid (src/util/stereo/dxr_flat_detect.h), one
+// workgroup per cell, one thread per point sample.
+//
+// Sampling matches dxr_flat_grid_from_rgba8, the detector's CPU reference:
+// each cell of an eye takes 8 x 16 point samples at its sub-grid centres,
+// averages them per channel, quantises the average to 8 bits as an UNORM
+// target would, and stores the luma (2R + 5G + B) / 8 on a 0..255 scale.
+// The detector's thresholds are in display-encoded units, so a view that
+// decodes on read (an sRGB or a float format) is re-encoded per texel
+// (push constant encode = 1).
+//
+// Dispatch: (grid width, grid height, 2); gl_WorkGroupID.z = the eye layer.
+// Output: float luma[2][grid height][grid width].
+
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 16) in;
+
+#define THREAD_COUNT (8u * 16u)
+
+layout(set = 0, binding = 0)
+uniform texture2DArray s_image;
+
+layout(set = 0, binding = 1, std430)
+writeonly buffer luma_buffer_t {
+  float luma[];
+};
+
+layout(push_constant)
+uniform push_data_t {
+  uint width;
+  uint height;
+  uint layers;
+  uint encode;
+};
+
+shared vec3 s_sum[THREAD_COUNT];
+
+vec3 encode_srgb(vec3 c) {
+  c = clamp(c, vec3(0.0f), vec3(1.0f));
+  vec3 lo = c * 12.92f;
+  vec3 hi = 1.055f * pow(c, vec3(1.0f / 2.4f)) - 0.055f;
+  return mix(hi, lo, lessThanEqual(c, vec3(0.0031308f)));
+}
+
+void main() {
+  uvec2 cell = gl_WorkGroupID.xy;
+  uvec2 grid = gl_NumWorkGroups.xy;
+  uint  eye  = gl_WorkGroupID.z;
+
+  float cw = float(width)  / float(grid.x);
+  float ch = float(height) / float(grid.y);
+
+  uint x = uint(float(cell.x) * cw + (float(gl_LocalInvocationID.x) + 0.5f) * cw / float(gl_WorkGroupSize.x));
+  uint y = uint(float(cell.y) * ch + (float(gl_LocalInvocationID.y) + 0.5f) * ch / float(gl_WorkGroupSize.y));
+  x = min(x, width - 1u);
+  y = min(y, height - 1u);
+
+  // A mono back buffer has one layer: both eyes read it (a flat picture).
+  int layer = int(min(eye, layers - 1u));
+
+  vec3 c = texelFetch(s_image, ivec3(int(x), int(y), layer), 0).rgb;
+
+  if (encode != 0u)
+    c = encode_srgb(c);
+
+  uint tid = gl_LocalInvocationIndex;
+  s_sum[tid] = clamp(c, vec3(0.0f), vec3(1.0f));
+
+  barrier();
+
+  for (uint stride = THREAD_COUNT / 2u; stride > 0u; stride /= 2u) {
+    if (tid < stride)
+      s_sum[tid] += s_sum[tid + stride];
+
+    barrier();
+  }
+
+  if (tid == 0u) {
+    vec3 c8 = floor(s_sum[0] / float(THREAD_COUNT) * 255.0f + 0.5f);
+    luma[(eye * grid.y + cell.y) * grid.x + cell.x] = (c8.r * 2.0f + c8.g * 5.0f + c8.b) / 8.0f;
+  }
+}

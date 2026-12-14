@@ -1,6 +1,8 @@
 #include "d3d11_device.h"
 #include "d3d11_context_imm.h"
 #include "d3d11_gdi.h"
+#include <cmath>
+
 #include "d3d11_texture.h"
 
 #include "../util/util_shared_res.h"
@@ -45,6 +47,43 @@ namespace dxvk {
     imageInfo.initialLayout   = VK_IMAGE_LAYOUT_UNDEFINED;
     imageInfo.shared          = vkImage != VK_NULL_HANDLE;
 
+    // Stereo mode: back eligible render targets with one layer per
+    // eye. The D3D11 side keeps seeing a single-layer resource, so
+    // everything below that is derived from m_desc (subresource
+    // counts, mapping buffers, layouts) stays at the app's view.
+    m_stereo = DetermineStereo(pDesc, Dimension, DxgiUsage, vkImage);
+
+    if (m_stereo)
+      imageInfo.numLayers = 2u;
+
+    // Per-eye array: screen-shaped, compute-written Texture2D array
+    if (!m_stereo && m_device->GetOptions()->stereo && m_device->GetOptions()->stereoArrayTextures
+     && Dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+     && pDesc->ArraySize > 1u && pDesc->ArraySize <= 32u
+     && vkImage == VK_NULL_HANDLE && m_11on12.Resource == nullptr
+     && (pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+     && !(pDesc->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))
+     && !(pDesc->MiscFlags & (D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_SHARED
+                            | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
+                            | D3D11_RESOURCE_MISC_GDI_COMPATIBLE | D3D11_RESOURCE_MISC_TILED))
+     && pDesc->Usage == D3D11_USAGE_DEFAULT && !pDesc->CPUAccessFlags
+     && pDesc->SampleDesc.Count == 1u) {
+      VkExtent2D backBuffer = m_device->GetStereoBackBufferSize();
+
+      if (backBuffer.width && backBuffer.height) {
+        double aspect   = double(pDesc->Width) / double(pDesc->Height);
+        double bbAspect = double(backBuffer.width) / double(backBuffer.height);
+
+        if (std::abs(aspect - bbAspect) <= 0.02 * bbAspect
+         && pDesc->Width * 8u >= backBuffer.width && pDesc->Width <= 2u * backBuffer.width) {
+          m_stereoArray = true;
+          imageInfo.numLayers = 2u * pDesc->ArraySize;
+          Logger::info(str::format("D3D11: stereo: per-eye texture array ", pDesc->Width, "x", pDesc->Height,
+            " format ", pDesc->Format, " slices ", pDesc->ArraySize));
+        }
+      }
+    }
+
     // Normalise hSharedhandle to INVALID_HANDLE_VALUE to allow passing in nullptr
     if (hSharedHandle == nullptr)
       hSharedHandle = INVALID_HANDLE_VALUE;
@@ -64,6 +103,9 @@ namespace dxvk {
       imageInfo.sharing.type = (m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)
         ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
         : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+
+      if (m_desc.NativeD3D11Handle)
+        imageInfo.sharing.type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
       imageInfo.sharing.handle = hSharedHandle;
     }
 
@@ -230,7 +272,7 @@ namespace dxvk {
                     "x", m_desc.Height,
                     "x", m_desc.Depth,
         "\n  Samples: ", m_desc.SampleDesc.Count,
-        "\n  Layers:  ", m_desc.ArraySize,
+        "\n  Layers:  ", imageInfo.numLayers,
         "\n  Levels:  ", m_desc.MipLevels,
         "\n  Usage:   ", std::hex, m_desc.BindFlags,
         "\n  Flags:   ", std::hex, m_desc.MiscFlags));
@@ -542,6 +584,109 @@ namespace dxvk {
         && (pImageInfo->numLayers     <= properties->maxArrayLayers)
         && (pImageInfo->mipLevels     <= properties->maxMipLevels)
         && (pImageInfo->sampleCount    & properties->sampleCounts);
+  }
+
+
+  bool D3D11CommonTexture::DetermineStereo(
+    const D3D11_COMMON_TEXTURE_DESC* pDesc,
+          D3D11_RESOURCE_DIMENSION    Dimension,
+          DXGI_USAGE                  DxgiUsage,
+          VkImage                     vkImage) const {
+    if (!m_device->GetOptions()->stereo)
+      return false;
+
+    // Only plain 2D render targets and depth buffers. Arrays, cube
+    // maps, 3D textures and anything whose image comes from elsewhere
+    // (imported, 11on12) keep the layer count they were given.
+    if (Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D
+     || pDesc->ArraySize != 1u
+     || vkImage != VK_NULL_HANDLE
+     || m_11on12.Resource != nullptr
+     || (pDesc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED
+                           | D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+                           | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) {
+      if (pDesc->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)) {
+        Logger::debug(str::format("D3D11: Mono target ", pDesc->Width, "x", pDesc->Height,
+          " format ", pDesc->Format, " array ", pDesc->ArraySize, " dim ", uint32_t(Dimension),
+          " bind ", pDesc->BindFlags, " misc ", pDesc->MiscFlags, ": not a plain 2D texture"));
+      }
+      return false;
+    }
+
+    // Render targets, depth buffers and compute-written intermediates
+    // (post-process chains that go through UAVs) all carry per-eye data.
+    // A UAV-only texture gets its layers filled by the per-eye dispatch
+    // replay; left mono it would merge both eyes into one image.
+    if (!(pDesc->BindFlags & (D3D11_BIND_RENDER_TARGET
+                            | D3D11_BIND_DEPTH_STENCIL
+                            | D3D11_BIND_UNORDERED_ACCESS)))
+      return false;
+
+    auto mono = [pDesc] (const char* reason) {
+      Logger::debug(str::format("D3D11: Mono target ", pDesc->Width, "x", pDesc->Height,
+        " format ", pDesc->Format, " array ", pDesc->ArraySize, " bind ", pDesc->BindFlags,
+        " misc ", pDesc->MiscFlags, ": ", reason));
+      return false;
+    };
+
+    constexpr UINT excludedMiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE
+      | D3D11_RESOURCE_MISC_SHARED
+      | D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+      | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
+      | D3D11_RESOURCE_MISC_GDI_COMPATIBLE
+      | D3D11_RESOURCE_MISC_TILED;
+
+    if (pDesc->MiscFlags & excludedMiscFlags)
+      return mono("misc flags");
+
+    // The host only ever sees the left eye, so anything
+    // the application can map or read back stays mono.
+    if (pDesc->Usage != D3D11_USAGE_DEFAULT || pDesc->CPUAccessFlags)
+      return mono("cpu access");
+
+    // The back buffer is stereo whatever its shape, and its
+    // shape defines what counts as a screen-shaped target below.
+    if (DxgiUsage & DXGI_USAGE_BACK_BUFFER) {
+      m_device->NotifyStereoBackBufferSize(pDesc->Width, pDesc->Height);
+      return true;
+    }
+
+    VkExtent2D backBuffer = m_device->GetStereoBackBufferSize();
+
+    if (backBuffer.width && backBuffer.height) {
+      // Per-eye content lives in targets that share the back buffer's
+      // aspect ratio (full, half, quarter resolution, bloom chains ...).
+      // Shadow maps and atlases (square, 2:1, 4:1), cube faces, LUTs
+      // and tiny helpers do not, and stay mono: a shadow map rendered
+      // through the eye shift would be wrong for both eyes.
+      double aspect   = double(pDesc->Width) / double(pDesc->Height);
+      double bbAspect = double(backBuffer.width) / double(backBuffer.height);
+
+      uint32_t smallDiv = m_device->GetOptions()->stereoSmallTargets;
+      bool tileGrid = smallDiv > 8u
+        && std::abs(double(pDesc->Height) - double(pDesc->Width) / bbAspect) < 1.0;
+
+      if (std::abs(aspect - bbAspect) > 0.02 * bbAspect && !tileGrid)
+        return mono("aspect");
+
+      // Compute-only textures may be per-tile data (stereoArrayTextures)
+      bool computeOnly = m_device->GetOptions()->stereoArrayTextures
+        && (pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+        && !(pDesc->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL));
+      uint32_t minDiv = std::max(computeOnly ? 128u : 8u, smallDiv);
+
+      if (pDesc->Width * minDiv < backBuffer.width || pDesc->Width > 2u * backBuffer.width)
+        return mono("size");
+    } else {
+      // No swap chain yet: square targets are almost always shadow
+      // maps and small ones are helper targets; both stay mono.
+      if (pDesc->Width == pDesc->Height || pDesc->Width < 256u)
+        return mono("no swap chain yet, square or small");
+    }
+
+    Logger::debug(str::format("D3D11: Stereo texture ",
+      pDesc->Width, "x", pDesc->Height, " format ", pDesc->Format));
+    return true;
   }
 
 

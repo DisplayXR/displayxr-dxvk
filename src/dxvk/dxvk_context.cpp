@@ -9,6 +9,28 @@
 #include "dxvk_context.h"
 
 namespace dxvk {
+
+  /**
+   * \brief Computes the query view count for the current record point
+   *
+   * A query begun or a timestamp written inside a render pass instance
+   * with multiview enabled consumes one query pool slot per view, so the
+   * query manager has to know how many slots to read back. Outside a
+   * render pass, or in a pass without a view mask, it is always one;
+   * layered rendering without multiview does not multiply queries.
+   * \param [in] flags Context flags
+   * \param [in] rendering Rendering info of the bound render pass
+   * \returns Number of slots a query consumes right now
+   */
+  static uint32_t computeQueryViewCount(
+    const DxvkContextFlags&       flags,
+    const VkRenderingInfo&        rendering) {
+    if (!flags.test(DxvkContextFlag::GpRenderPassActive) || !rendering.viewMask)
+      return 1u;
+
+    return bit::popcnt(rendering.viewMask);
+  }
+
   
   DxvkContext::DxvkContext(const Rc<DxvkDevice>& device)
   : m_device      (device),
@@ -213,12 +235,18 @@ namespace dxvk {
 
   
   void DxvkContext::beginQuery(const Rc<DxvkQuery>& query) {
-    m_queryManager.enableQuery(m_cmd, query);
+    // May be called with a render pass active, in which
+    // case the query begins inside that pass instance.
+    m_queryManager.enableQuery(m_cmd, query,
+      computeQueryViewCount(m_flags, m_state.om.renderingInfo.rendering));
   }
 
 
   void DxvkContext::endQuery(const Rc<DxvkQuery>& query) {
-    m_queryManager.disableQuery(m_cmd, query);
+    // Restarts the remaining queries of the same type
+    // inside the active render pass instance, if any.
+    m_queryManager.disableQuery(m_cmd, query,
+      computeQueryViewCount(m_flags, m_state.om.renderingInfo.rendering));
   }
   
   
@@ -862,8 +890,9 @@ namespace dxvk {
           uint32_t y,
           uint32_t z) {
     if (this->commitComputeState<false>()) {
+      // Dispatches never happen inside a render pass
       m_queryManager.beginQueries(m_cmd,
-        VK_QUERY_TYPE_PIPELINE_STATISTICS);
+        VK_QUERY_TYPE_PIPELINE_STATISTICS, 1u);
       
       m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, x, y, z);
       m_cmd->addStatCtr(DxvkStatCounter::CmdDispatchCalls, 1u);
@@ -882,8 +911,9 @@ namespace dxvk {
       return;
 
     if (this->commitComputeState<true>()) {
+      // Dispatches never happen inside a render pass
       m_queryManager.beginQueries(m_cmd,
-        VK_QUERY_TYPE_PIPELINE_STATISTICS);
+        VK_QUERY_TYPE_PIPELINE_STATISTICS, 1u);
 
       m_cmd->cmdDispatchIndirect(DxvkCmdBuffer::ExecBuffer,
         argInfo.buffer, argInfo.offset + offset);
@@ -2342,9 +2372,11 @@ namespace dxvk {
     if (!attachments.empty()) {
       DxvkFramebufferSize fbSize = m_state.om.framebufferInfo.size();
 
+      // Inside a multiview render pass, clear rects must cover exactly
+      // one layer; the clear is applied to every view in the view mask.
       VkClearRect clearRect = { };
       clearRect.rect.extent = VkExtent2D { fbSize.width, fbSize.height };
-      clearRect.layerCount = fbSize.layers;
+      clearRect.layerCount = m_state.om.renderingInfo.rendering.viewMask ? 1u : fbSize.layers;
 
       m_cmd->cmdClearAttachments(DxvkCmdBuffer::ExecBuffer,
         attachments.size(), attachments.data(), 1u, &clearRect);
@@ -2429,7 +2461,7 @@ namespace dxvk {
 
       // We can only fold the resolve into the render pass if all layers are
       // to be resolved.
-      uint32_t layerMask = (2u << (m_state.om.renderingInfo.rendering.layerCount - 1u)) - 1u;
+      uint32_t layerMask = (2u << (getRenderPassLayerCount() - 1u)) - 1u;
 
       if (resolve.layerMask != layerMask)
         continue;
@@ -2811,6 +2843,22 @@ namespace dxvk {
 
     m_state.vp.viewportCount = viewportCount;
     m_flags.set(DxvkContextFlag::GpDirtyViewport);
+  }
+
+
+  void DxvkContext::setStereoMultiview(
+          bool                enable) {
+    if (m_stereoMultiview == enable)
+      return;
+
+    m_stereoMultiview = enable;
+
+    // The view mask is baked into both the render pass instance and
+    // the pipeline state, so end the current pass and let the next
+    // draw re-derive both from the bound render targets.
+    this->endCurrentPass(true);
+
+    m_flags.set(DxvkContextFlag::GpDirtyRenderTargets);
   }
   
   
@@ -3202,7 +3250,10 @@ namespace dxvk {
   
   
   void DxvkContext::writeTimestamp(const Rc<DxvkQuery>& query) {
-    m_queryManager.writeTimestamp(m_cmd, query);
+    // Timestamps are not scoped and may land inside an active
+    // render pass instance, where multiview multiplies the slots.
+    m_queryManager.writeTimestamp(m_cmd, query,
+      computeQueryViewCount(m_flags, m_state.om.renderingInfo.rendering));
   }
 
 
@@ -6035,7 +6086,7 @@ namespace dxvk {
       return false;
 
     dstKey.layerIndex = region.dstSubresource.baseArrayLayer - relativeLayer;
-    dstKey.layerCount = m_state.om.renderingInfo.rendering.layerCount;
+    dstKey.layerCount = getRenderPassLayerCount();
 
     if (dstKey.layerIndex + dstKey.layerCount > dstImage->info().numLayers)
       return false;
@@ -6195,9 +6246,13 @@ namespace dxvk {
         m_state.om.renderTargets,
         m_state.om.renderPassOps);
       
-      // Begin occlusion queries
-      m_queryManager.beginQueries(m_cmd, VK_QUERY_TYPE_OCCLUSION);
-      m_queryManager.beginQueries(m_cmd, VK_QUERY_TYPE_PIPELINE_STATISTICS);
+      // Begin occlusion queries inside the pass instance that was just
+      // bound. With stereo multiview each query consumes one slot per view.
+      uint32_t queryViewCount = computeQueryViewCount(m_flags,
+        m_state.om.renderingInfo.rendering);
+
+      m_queryManager.beginQueries(m_cmd, VK_QUERY_TYPE_OCCLUSION, queryViewCount);
+      m_queryManager.beginQueries(m_cmd, VK_QUERY_TYPE_PIPELINE_STATISTICS, queryViewCount);
     }
   }
   
@@ -6520,6 +6575,17 @@ namespace dxvk {
     renderingInfo.renderArea.extent = VkExtent2D { fbSize.width, fbSize.height };
     renderingInfo.layerCount = fbSize.layers;
 
+    // Stereo multiview: render both layers in one pass. The view mask
+    // selects the layers and layerCount is ignored, so set it to 1. The
+    // same mask is applied to the pipeline state in updateRenderTargets.
+    uint32_t viewMask = computeStereoViewMask(framebufferInfo);
+
+    if (viewMask) {
+      renderingInfo.viewMask = viewMask;
+      renderingInfo.layerCount = 1u;
+      renderingInheritance.viewMask = viewMask;
+    }
+
     if (colorInfoCount) {
       renderingInfo.colorAttachmentCount = colorInfoCount;
       renderingInfo.pColorAttachments = m_state.om.renderingInfo.color.data();
@@ -6572,7 +6638,7 @@ namespace dxvk {
       VkClearRect clearRect = { };
       clearRect.rect.extent.width   = fbSize.width;
       clearRect.rect.extent.height  = fbSize.height;
-      clearRect.layerCount          = fbSize.layers;
+      clearRect.layerCount          = viewMask ? 1u : fbSize.layers;
 
       m_cmd->cmdClearAttachments(DxvkCmdBuffer::ExecBuffer, lateClearCount, lateClears.data(), 1, &clearRect);
     }
@@ -6665,8 +6731,10 @@ namespace dxvk {
       m_cmd->cmdBeginTransformFeedback(
         0, MaxNumXfbBuffers, ctrBuffers, ctrOffsets);
       
+      // Transform feedback only runs inside a render pass
       m_queryManager.beginQueries(m_cmd,
-        VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
+        VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT,
+        computeQueryViewCount(m_flags, m_state.om.renderingInfo.rendering));
     }
   }
 
@@ -7639,6 +7707,44 @@ namespace dxvk {
   }
 
 
+  uint32_t DxvkContext::computeStereoViewMask(
+    const DxvkFramebufferInfo&    framebufferInfo) const {
+    // Rule: 0b11 iff stereo multiview is enabled, the device supports
+    // multiview, and every bound attachment view has exactly two array
+    // layers. Anything else (mono targets, mixed layer counts, no
+    // attachments) renders as before with a zero view mask.
+    if (likely(!m_stereoMultiview))
+      return 0u;
+
+    if (!m_device->features().vk11.multiview)
+      return 0u;
+
+    if (!framebufferInfo.numAttachments())
+      return 0u;
+
+    for (uint32_t i = 0; i < framebufferInfo.numAttachments(); i++) {
+      const auto& attachment = framebufferInfo.getAttachment(i);
+
+      if (!attachment.view || attachment.view->info().layerCount != 2u)
+        return 0u;
+    }
+
+    return 0x3u;
+  }
+
+
+  uint32_t DxvkContext::getRenderPassLayerCount() const {
+    // Number of layers actually rendered by the current render pass
+    // instance. With multiview, layerCount is 1 and the view mask
+    // determines the layers.
+    const auto& rendering = m_state.om.renderingInfo.rendering;
+
+    return rendering.viewMask
+      ? bit::popcnt(rendering.viewMask)
+      : rendering.layerCount;
+  }
+
+
   void DxvkContext::updateRenderTargets() {
     if (m_flags.test(DxvkContextFlag::GpDirtyRenderTargets)) {
       m_flags.clr(DxvkContextFlag::GpDirtyRenderTargets);
@@ -7660,9 +7766,11 @@ namespace dxvk {
         m_state.om.renderTargets,
         m_state.om.renderPassOps);
 
-      // Update relevant graphics pipeline state
+      // Update relevant graphics pipeline state. The view mask must
+      // match the one renderPassBindFramebuffer derives for this
+      // framebuffer, otherwise pipeline and render pass disagree.
       m_state.gp.state.ms.setSampleCount(fbInfo.getSampleCount());
-      m_state.gp.state.rt = fbInfo.getRtInfo();
+      m_state.gp.state.rt = fbInfo.getRtInfo(computeStereoViewMask(fbInfo));
 
       for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
         const auto& attachment = fbInfo.getColorTarget(i).view;

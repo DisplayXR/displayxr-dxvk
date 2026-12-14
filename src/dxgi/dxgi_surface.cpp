@@ -26,7 +26,8 @@ namespace dxvk {
     *ppvObject = nullptr;
 
     if (riid == __uuidof(IUnknown)
-     || riid == __uuidof(IDXGIVkSurfaceFactory)) {
+     || riid == __uuidof(IDXGIVkSurfaceFactory)
+     || riid == __uuidof(IDXGIVkSurfaceFactory1)) {
       *ppvObject = ref(this);
       return S_OK;
     }
@@ -37,6 +38,11 @@ namespace dxvk {
     }
 
     return E_NOINTERFACE;
+  }
+
+
+  HWND STDMETHODCALLTYPE DxgiSurfaceFactory::GetWindow() {
+    return m_ownsWindow ? nullptr : m_window;
   }
 
 

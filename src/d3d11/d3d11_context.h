@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <type_traits>
 #include <vector>
 
@@ -23,8 +25,169 @@
 
 namespace dxvk {
 
+  /**
+   * \brief Stereo replay statistics (d3d11.stereoStats)
+   *
+   * Per-process counters, only touched while the option is on. The
+   * immediate context logs per-frame averages every N presents.
+   */
+  enum class D3D11StereoStat : uint32_t {
+    Draws,                  ///< Draw calls reaching the stereo check
+    DrawsStereoTarget,      ///< ... with a stereo-tagged RTV/DSV bound
+    ReplayGeometry,         ///< Draws replayed per eye, depth test on
+    ReplayScreen,           ///< Draws replayed per eye, screen-space
+    ReplayWithViewCb,       ///< Replayed draws/dispatches with option A buffers
+    Dispatches,             ///< Dispatch calls reaching the stereo check
+    DispatchesStereo,       ///< ... with a stereo SRV or UAV bound
+    ReplayDispatch,         ///< Dispatches replayed per eye
+    ReplayDispatchReadOnly, ///< ... of which write no stereo texture
+    SkipDispatchReadOnly,   ///< Read-only dispatches run once (writes mode)
+    ReplayLayered,          ///< Replayed draws that took the layered path
+    Count
+  };
+
+  extern std::atomic<bool> g_stereoStatsOn;
+  extern std::array<std::atomic<uint64_t>, uint32_t(D3D11StereoStat::Count)> g_stereoStats;
+
+  inline void StereoStat(D3D11StereoStat stat) {
+    if (unlikely(g_stereoStatsOn.load(std::memory_order_relaxed)))
+      g_stereoStats[uint32_t(stat)].fetch_add(1u, std::memory_order_relaxed);
+  }
+
   class D3D11DeferredContext;
   class D3D11ImmediateContext;
+
+  /**
+   * \brief Stereo replay attachment substitution
+   *
+   * A render target or depth-stencil attachment on a stereo-tagged
+   * texture, with the per-eye layer views that replace the FULL
+   * view while a screen-space draw is replayed.
+   */
+  struct D3D11StereoReplayTarget {
+    /// Color attachment index, or \c MaxNumRenderTargets for depth
+    uint32_t                          index = 0u;
+    /// Single-layer views, one per eye
+    std::array<Rc<DxvkImageView>, 2>  layers = { };
+  };
+
+  /**
+   * \brief Stereo replay resource substitution
+   *
+   * A shader resource or unordered access view on a stereo-tagged
+   * texture, with the per-eye layer views that replace it while
+   * a draw or dispatch is replayed, and the view to restore.
+   */
+  struct D3D11StereoReplayView {
+    /// Shader stages that access the binding
+    VkShaderStageFlags                stages = 0u;
+    /// Backend resource binding slot
+    uint32_t                          slot = 0u;
+    /// Single-layer views, one per eye
+    std::array<Rc<DxvkImageView>, 2>  layers = { };
+    /// View bound by the D3D11 state, rebound afterwards
+    Rc<DxvkImageView>                 restore = nullptr;
+  };
+
+  /**
+   * \brief Stereo replay constant buffer substitution (option A)
+   *
+   * A constant buffer recognised as the engine's view uniform buffer,
+   * with the per-eye patched copies that replace it while a draw or
+   * dispatch is replayed, and the slice to restore.
+   * See the stereo design notes and d3d11_stereo_viewcb.h.
+   */
+  struct D3D11StereoReplayCb {
+    /// Shader stage that binds the buffer
+    VkShaderStageFlags                stages = 0u;
+    /// Backend uniform buffer slot
+    uint32_t                          slot = 0u;
+    /// Patched copies, one per eye
+    std::array<DxvkBufferSlice, 2>    eyes = { };
+    /// Slice bound by the D3D11 state, rebound afterwards
+    DxvkBufferSlice                   restore;
+    /// The copies shear clip space (see stereoViewCbProfileShears)
+    bool                              shear = true;
+  };
+
+  /**
+   * \brief Stereo replay buffer view substitution
+   *
+   * A buffer SRV or UAV on a buffer that has a right-eye twin.
+   */
+  struct D3D11StereoReplayBufferView {
+    VkShaderStageFlags                stages = 0u;
+    uint32_t                          slot = 0u;
+    /// Views per eye; the left one is what the D3D11 state binds
+    std::array<Rc<DxvkBufferView>, 2> eyes = { };
+  };
+
+  /**
+   * \brief Stereo per-eye replay state
+   *
+   * Captured by the CS command that executes a screen-space draw or
+   * a dispatch once per eye with per-layer views substituted. The
+   * D3D11 context state is untouched by a replay: the backend
+   * bindings are restored before the command returns, so later
+   * draws see the regular (FULL / left-eye) views again.
+   * See the stereo design notes, "Pass rule".
+   */
+  struct D3D11StereoReplayState {
+    /// Whether this is a draw (attachments and shift apply)
+    bool                              isGraphics = false;
+    /// Whether this is a geometry pass (depth test on) replayed per
+    /// eye instead of rendered through multiview, see the
+    /// stereoReplayGeometry option. The shift stays on and the shared
+    /// stereo parameters are pushed per eye so that the mono pass,
+    /// in which ViewIndex reads 0, applies this eye's separation.
+    bool                              geometry = false;
+    /// Pre-rasterization stage that applies the clip-space shift
+    /// for multiview passes. Disabled while replaying a screen-space
+    /// pass since the per-eye passes render with a zero view mask;
+    /// kept enabled for a geometry replay.
+    VkShaderStageFlagBits             shiftStage = VkShaderStageFlagBits(0);
+    /// Shared stereo parameters as pushed by the D3D11 context at
+    /// record time; a geometry replay overrides and restores them
+    D3D11StereoPushData               params = { };
+    /// Attachments as bound by the D3D11 state (FULL views)
+    DxvkRenderTargets                 targets;
+    /// Attachments to substitute per eye
+    small_vector<D3D11StereoReplayTarget, 4> targetSubs;
+    /// Shader resources and UAVs to substitute per eye
+    small_vector<D3D11StereoReplayView, 8>   viewSubs;
+    /// View uniform buffers to substitute per eye (option A)
+    small_vector<D3D11StereoReplayCb, 4>     cbSubs;
+    /// Buffer views to substitute per eye (twinned buffers)
+    small_vector<D3D11StereoReplayBufferView, 4> bufSubs;
+    /// Indirect argument buffer per eye, when it has a right-eye twin
+    std::array<DxvkBufferSlice, 2>    argEyes = { };
+    bool                              argSub = false;
+    /// Layered replay: the attachments stay bound (two-layer views) and
+    /// the eye is routed through bit 1 of the shift stage's push dword
+    bool                              layered = false;
+    /// Push dword value of the shift stage to restore after a replay
+    uint32_t                          restoreStageData = 1u;
+    /// Whether the shift stage reads a substituted view buffer, in which
+    /// case its matrices already carry the eye offset and the clip-space
+    /// shift is turned off for the replay
+    bool                              cbShiftStage = false;
+
+    /**
+     * \brief Binds per-eye views
+     * \param [in] ctx Backend context
+     * \param [in] eye Eye layer, 0 = left, 1 = right
+     */
+    void bind(
+            DxvkContext*              ctx,
+            uint32_t                  eye) const;
+
+    /**
+     * \brief Restores views bound by the D3D11 state
+     * \param [in] ctx Backend context
+     */
+    void restore(
+            DxvkContext*              ctx) const;
+  };
 
   template<bool IsDeferred>
   struct D3D11ContextObjectForwarder;
@@ -96,6 +259,46 @@ namespace dxvk {
     D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE GetType();
 
     UINT STDMETHODCALLTYPE GetContextFlags();
+
+    /**
+     * \brief Queries the scene depth pick
+     *
+     * Stereo fork (M3-AUTOCONV-DESIGN.md, section 3). Returns the
+     * stereo-tagged depth texture with the most depth-tested draws in
+     * the previous completed frame, i.e. the frame that the last
+     * RotateSceneDepthFrame call closed, and its Z convention. Only the
+     * immediate context tracks this; the caller holds the context lock.
+     * \param [out] Image Backend image of the picked depth texture
+     * \param [out] Mode 0 = undetected, 1 = reverse-Z, 2 = forward-Z
+     * \returns \c true if a texture was picked
+     */
+    bool GetSceneDepthPick(
+            Rc<DxvkImage>&                    Image,
+            uint32_t&                         Mode) const {
+      Image = m_sceneDepthPick.image;
+      Mode = m_sceneDepthPick.mode;
+      return Image != nullptr;
+    }
+
+    /**
+     * \brief Queries the scene depth pick with its statistics
+     * \returns Pick of the previous completed frame
+     */
+    const D3D11SceneDepthPick& GetSceneDepthPick() const {
+      return m_sceneDepthPick;
+    }
+
+    /**
+     * \brief Closes the scene depth frame
+     *
+     * Picks the scene depth texture for the frame recorded so far,
+     * publishes it through GetSceneDepthPick and starts a new frame.
+     * The immediate context calls this from EndFrame, i.e. once per
+     * Present, before the swap chain's stereo work of that Present;
+     * the swap chain does not need to call it. No-op on deferred
+     * contexts. The caller holds the context lock.
+     */
+    void RotateSceneDepthFrame();
     
     void STDMETHODCALLTYPE ClearState();
 
@@ -804,6 +1007,29 @@ namespace dxvk {
 
     D3D11ShaderStageState<Rc<DxvkBuffer>> m_instanceData;
 
+    /// Stereo parameters as last pushed to the shared push data
+    /// block (D3D11StereoPushData): the option values from the
+    /// constructor, then whatever SetStereoParams pushed. Captured
+    /// by a per-eye geometry replay, which restores them after its
+    /// mono passes. A deferred context only ever holds the option
+    /// values, since SetStereoParams reaches the immediate context.
+    D3D11StereoPushData         m_stereoParams = { };
+
+    /// The stereo parameters the previous frame drew with (immediate
+    /// context, RotateStereoPrevParams once per Present): option A shears
+    /// the view buffers' previous-frame matrices with them.
+    D3D11StereoPushData         m_stereoPrevParams = { };
+
+    /// Scene depth tracking for the frame being recorded, and the
+    /// pick of the previous completed frame (immediate context only)
+    D3D11SceneDepthState        m_sceneDepth;
+    D3D11SceneDepthPick         m_sceneDepthPick;
+
+    /// Stickiness of the pick: a candidate has to beat the current
+    /// pick 2x for 3 consecutive frames before it replaces it
+    DxvkImage*                  m_sceneDepthChallenger = nullptr;
+    uint32_t                    m_sceneDepthChallengerFrames = 0u;
+
     DxvkCsChunkRef AllocCsChunk();
     
     DxvkBufferSlice AllocStagingBuffer(
@@ -861,7 +1087,84 @@ namespace dxvk {
     void BindShader(
       const D3D11CommonShader*                pShaderModule);
 
+    void BindStereoShiftStage();
+
+    void ResolveSceneDepthBinding();
+
+    void TrackSceneDepthClear(
+            D3D11DepthStencilView*            pView,
+            float                             Depth);
+
+    /**
+     * \brief Counts a draw for the scene depth pick
+     *
+     * Called once per D3D11 draw. Zero cost unless a stereo-tagged
+     * DSV is bound: then a depth-tested draw (depth enabled, or the
+     * default depth-stencil state) increments the bound texture's
+     * counters, with the depth function as Z convention evidence.
+     */
+    void TrackSceneDepthDraw() {
+      if constexpr (!IsDeferred) {
+        if (likely(m_sceneDepth.current < 0))
+          return;
+
+        if (unlikely(m_state.om.dsv.ptr() != m_sceneDepth.currentDsv))
+          return;
+
+        auto& entry = m_sceneDepth.entries[m_sceneDepth.current];
+        auto dsState = m_state.om.dsState.ptr();
+
+        if (!dsState) {
+          // Default state: depth enabled, LESS
+          entry.depthTestedDraws += 1u;
+          entry.lessDraws += 1u;
+          return;
+        }
+
+        if (!dsState->Desc().DepthEnable)
+          return;
+
+        entry.depthTestedDraws += 1u;
+
+        switch (dsState->Desc().DepthFunc) {
+          case D3D11_COMPARISON_GREATER:
+          case D3D11_COMPARISON_GREATER_EQUAL:
+            entry.greaterDraws += 1u;
+            break;
+
+          case D3D11_COMPARISON_LESS:
+          case D3D11_COMPARISON_LESS_EQUAL:
+            entry.lessDraws += 1u;
+            break;
+
+          default:
+            break;
+        }
+      }
+    }
+
     void BindFramebuffer();
+
+    bool IsStereoReplayEnabled() const;
+
+    bool GetStereoDrawReplayState(
+            D3D11StereoReplayState&           State,
+            uint32_t                          ElementCount);
+
+    bool GetStereoDispatchReplayState(
+            D3D11StereoReplayState&           State);
+
+    void AddStereoReplayShaderResources(
+            D3D11StereoReplayState&           State,
+            D3D11ShaderType                   Stage);
+
+    void AddStereoReplayUnorderedAccessViews(
+            D3D11StereoReplayState&           State,
+            D3D11ShaderType                   Stage);
+
+    void AddStereoReplayConstantBuffers(
+            D3D11StereoReplayState&           State,
+            D3D11ShaderType                   Stage);
 
     void BindDrawBuffers(
             D3D11Buffer*                      pBufferForArgs,
@@ -1244,6 +1547,169 @@ namespace dxvk {
         m_csChunk = AllocCsChunk();
       }
     }
+
+    template<typename Cmd>
+    void EmitStereoReplay(D3D11StereoReplayState&& state, Cmd&& command) {
+      // One CS command for both eyes. Going through EmitCs also ends
+      // any draw batch in progress, so a replayed draw is never merged
+      // into a multi-draw. Captures are only ever copied from, never
+      // moved, since a deferred command list may execute repeatedly.
+      EmitCs([
+        cState   = std::move(state),
+        cCommand = std::move(command)
+      ] (DxvkContext* ctx) {
+        for (uint32_t eye = 0u; eye < 2u; eye++) {
+          cState.bind(ctx, eye);
+          cCommand(ctx);
+        }
+
+        cState.restore(ctx);
+      });
+    }
+
+    // d3d11.sbsUiSplit: the game draws its own side-by-side pair into the
+    // back buffer. A back buffer draw whose viewport crosses the centre
+    // line is 2D content drawn once over both eyes: draw it once per half,
+    // squeezed to the half, the two copies sbsUiShift pixels apart.
+    template<typename Cmd>
+    bool TryEmitSbsUiDraw(Cmd&& command) {
+      if (likely(!m_state.om.sbsUiWidth))
+        return false;
+
+      if (m_state.rs.numViewports != 1u)
+        return false;
+
+      const auto& vp = m_state.rs.viewports[0];
+      float half = 0.5f * float(m_state.om.sbsUiWidth);
+
+      if (!(vp.TopLeftX < half - 1.0f && vp.TopLeftX + vp.Width > half + 1.0f))
+        return false;
+
+      // A draw that samples a copy of the screen (a blurred backdrop
+      // behind a menu) already holds both eyes side by side: it stays
+      // one draw. A screen copy is taken to be a render target with the
+      // shape of the back buffer in pixel shader slot 0.
+      if (auto srv = m_state.srv[D3D11ShaderType::ePixel].views[0].ptr()) {
+        auto texture = GetCommonTexture(srv->GetResourcePtr());
+
+        if (texture && (texture->Desc()->BindFlags & D3D11_BIND_RENDER_TARGET)) {
+          uint64_t a = uint64_t(texture->Desc()->Width) * m_state.om.sbsUiHeight;
+          uint64_t b = uint64_t(texture->Desc()->Height) * m_state.om.sbsUiWidth;
+
+          if (a * 100u <= b * 101u && b * 100u <= a * 101u)
+            return false;
+        }
+      }
+
+      bool scissorOn = m_state.rs.state && m_state.rs.state->Desc().ScissorEnable;
+      float shift = 0.5f * m_parent->GetOptions()->sbsUiShift;
+
+      // 0, 1: the eyes; 2: the viewport as the application set it
+      std::array<DxvkViewport, 3> v = { };
+
+      for (uint32_t e = 0u; e < 3u; e++) {
+        float scale = e < 2u ? 0.5f : 1.0f;
+        float base  = e == 1u ? half : 0.0f;
+        float off   = base + (e == 0u ? -shift : e == 1u ? shift : 0.0f) * scale;
+
+        v[e].viewport.x = vp.TopLeftX * scale + off;
+        v[e].viewport.y = vp.Height + vp.TopLeftY;
+        v[e].viewport.width = vp.Width * scale;
+        v[e].viewport.height = -vp.Height;
+        v[e].viewport.minDepth = vp.MinDepth;
+        v[e].viewport.maxDepth = vp.MaxDepth;
+
+        // The copy for one eye never leaves its half
+        int32_t lo = e < 2u ? int32_t(base) : 0;
+        int32_t hi = e < 2u ? int32_t(base + half) : int32_t(D3D11_VIEWPORT_BOUNDS_MAX);
+
+        if (!scissorOn) {
+          v[e].scissor.offset = VkOffset2D { lo, 0 };
+          v[e].scissor.extent = VkExtent2D { uint32_t(hi - lo), D3D11_VIEWPORT_BOUNDS_MAX };
+        } else if (m_state.rs.numScissors) {
+          const auto& sr = m_state.rs.scissors[0];
+          int32_t l = std::clamp(int32_t(std::floor(float(sr.left) * scale + off)), lo, hi);
+          int32_t r = std::clamp(int32_t(std::ceil(float(std::max(sr.left, sr.right)) * scale + off)), lo, hi);
+
+          v[e].scissor.offset = VkOffset2D { l, sr.top };
+          v[e].scissor.extent = VkExtent2D { uint32_t(r - l),
+            uint32_t(std::max(sr.top, sr.bottom) - sr.top) };
+        }
+      }
+
+      EmitCs([
+        cViewports = v,
+        cCommand   = std::move(command)
+      ] (DxvkContext* ctx) {
+        for (uint32_t eye = 0u; eye < 2u; eye++) {
+          ctx->setViewports(1u, &cViewports[eye]);
+          cCommand(ctx);
+        }
+
+        ctx->setViewports(1u, &cViewports[2]);
+      });
+
+      return true;
+    }
+
+    // ElementCount: vertices (or indices) times instances, ~0u when unknown
+    template<typename Cmd>
+    bool TryEmitStereoDraw(Cmd&& command, uint32_t ElementCount = ~0u) {
+      StereoStat(D3D11StereoStat::Draws);
+
+      // Zero cost unless a stereo-tagged target is bound. Dirty
+      // bindings must have been applied by the caller already.
+      if (likely(!m_state.om.stereoTargets))
+        return false;
+
+      StereoStat(D3D11StereoStat::DrawsStereoTarget);
+
+      if (unlikely(!IsStereoReplayEnabled()))
+        return false;
+
+      D3D11StereoReplayState state;
+
+      if (!GetStereoDrawReplayState(state, ElementCount))
+        return false;
+
+      EmitStereoReplay(std::move(state), std::move(command));
+      return true;
+    }
+
+    template<typename Cmd>
+    bool TryEmitStereoDispatch(Cmd&& command) {
+      StereoStat(D3D11StereoStat::Dispatches);
+
+      if (likely(!m_state.srv[D3D11ShaderType::eCompute].stereoCount
+              && !m_state.uav.stereoCount
+              && !D3D11Buffer::StereoTwinsExist()))
+        return false;
+
+      StereoStat(D3D11StereoStat::DispatchesStereo);
+
+      if (unlikely(!IsStereoReplayEnabled()))
+        return false;
+
+      D3D11StereoReplayState state;
+
+      if (!GetStereoDispatchReplayState(state))
+        return false;
+
+      // An indirect dispatch whose arguments were written per eye
+      if (m_stereoIndirectArgs != nullptr) {
+        if (auto twin = m_stereoIndirectArgs->GetStereoTwin(); twin != nullptr) {
+          DxvkBufferSlice left = m_stereoIndirectArgs->GetBufferSlice();
+          state.argEyes = { left, DxvkBufferSlice(twin, left.offset(), left.length()) };
+          state.argSub = true;
+        }
+      }
+
+      EmitStereoReplay(std::move(state), std::move(command));
+      return true;
+    }
+
+    /// Argument buffer of the indirect dispatch being recorded
+    D3D11Buffer* m_stereoIndirectArgs = nullptr;
 
     template<typename T>
     const D3D11CommonShader* GetCommonShader(T* pShader) const {

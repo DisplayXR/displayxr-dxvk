@@ -1068,6 +1068,19 @@ namespace dxvk {
       const DxvkViewport*       viewports);
 
     /**
+     * \brief Enables or disables stereo multiview
+     *
+     * When enabled, any render pass whose attachments all have
+     * exactly two array layers is recorded with a view mask of
+     * 0b11, so that every draw renders both eyes at once. Inert
+     * if the device does not support the \c multiview feature.
+     * Ends the current render pass when the state changes.
+     * \param [in] enable Whether to enable stereo multiview
+     */
+    void setStereoMultiview(
+            bool                enable);
+
+    /**
      * \brief Sets blend constants
      * 
      * Blend constants are a set of four floating
@@ -1404,6 +1417,8 @@ namespace dxvk {
     Rc<DxvkLatencyTracker>  m_latencyTracker;
     uint64_t                m_latencyFrameId = 0u;
     bool                    m_endLatencyTracking = false;
+
+    bool                    m_stereoMultiview = false;
 
     DxvkImplicitResolveTracker  m_implicitResolves;
 
@@ -1750,6 +1765,11 @@ namespace dxvk {
 
     DxvkFramebufferInfo makeFramebufferInfo(
       const DxvkRenderTargets&      renderTargets);
+
+    uint32_t computeStereoViewMask(
+      const DxvkFramebufferInfo&    framebufferInfo) const;
+
+    uint32_t getRenderPassLayerCount() const;
 
     void updateRenderTargets();
     

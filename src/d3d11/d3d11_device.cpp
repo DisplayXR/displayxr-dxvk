@@ -49,7 +49,7 @@ namespace dxvk {
     m_dxvkDevice        (pContainer->GetDXVKDevice()),
     m_dxvkAdapter       (m_dxvkDevice->adapter()),
     m_d3d11Formats      (m_dxvkDevice),
-    m_d3d11Options      (m_dxvkDevice->instance()->config()),
+    m_d3d11Options      (CreateOptions(m_dxvkDevice)),
     m_shaderOptions     (GetShaderOptions(m_dxvkDevice, m_d3d11Options)),
     m_maxFeatureLevel   (D3D11DeviceFeatures::GetMaxFeatureLevel(*m_dxvkDevice)),
     m_deviceFeatures    (*m_dxvkDevice, m_d3d11Options, m_featureLevel) {
@@ -1541,6 +1541,30 @@ namespace dxvk {
     if (ppResource == nullptr)
       return S_FALSE;
 
+#ifdef _WIN32
+    if (!IsWine()) {
+      // Native Windows: a handle the system D3D11 runtime shared, usually
+      // from another process. Its runtime private data is opaque, so the
+      // description comes from the system D3D12 runtime, and the memory
+      // imports straight from the NT handle.
+      D3D11_COMMON_TEXTURE_DESC desc = { };
+
+      if (!QueryNativeSharedTextureDesc(hResource, &desc))
+        return E_INVALIDARG;
+
+      try {
+        const Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, hResource);
+        texture->QueryInterface(ReturnedInterface, ppResource);
+        Logger::info(str::format("D3D11Device::OpenSharedResource1: Imported native D3D11 texture ",
+          desc.Width, "x", desc.Height, " array ", desc.ArraySize, " format ", desc.Format));
+        return S_OK;
+      } catch (const DxvkError& e) {
+        Logger::err(e.message());
+        return E_INVALIDARG;
+      }
+    }
+#endif
+
     union d3dkmt_desc d3dkmt;
 
     D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query = { };
@@ -2570,6 +2594,148 @@ namespace dxvk {
   }
 
 
+  bool D3D11Device::QueryNativeSharedTextureDesc(
+          HANDLE                      hResource,
+          D3D11_COMMON_TEXTURE_DESC*  pDesc) {
+#ifdef _WIN32
+    // One system D3D12 device on our adapter, kept for the process. The
+    // system DLLs load by full path: dxgi.dll and d3d11.dll by name are DXVK.
+    static dxvk::mutex           s_mutex;
+    static Com<ID3D12Device>     s_device;
+    static bool                  s_failed = false;
+
+    std::lock_guard<dxvk::mutex> lock(s_mutex);
+
+    if (!s_device && !s_failed) {
+      s_failed = true;
+
+      DxvkAdapterInfo info = m_dxvkDevice->adapter()->info();
+
+      if (!info.luidIsValid) {
+        Logger::warn("D3D11Device: Native shared texture import needs an adapter LUID");
+        return false;
+      }
+
+      LUID luid;
+      std::memcpy(&luid, info.deviceLuid, sizeof(luid));
+
+      wchar_t systemDir[MAX_PATH];
+      UINT length = ::GetSystemDirectoryW(systemDir, MAX_PATH);
+
+      if (!length || length >= MAX_PATH)
+        return false;
+
+      std::wstring dir(systemDir, length);
+      HMODULE dxgi  = ::LoadLibraryW((dir + L"\\dxgi.dll").c_str());
+      HMODULE d3d12 = ::LoadLibraryW((dir + L"\\d3d12.dll").c_str());
+
+      using PFN_CreateFactory = HRESULT (WINAPI *)(REFIID, void**);
+      auto createFactory = dxgi ? reinterpret_cast<PFN_CreateFactory>(::GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+      auto createDevice  = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(::GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
+
+      if (!createFactory || !createDevice) {
+        Logger::warn("D3D11Device: Cannot load the system dxgi.dll / d3d12.dll for native shared textures");
+        return false;
+      }
+
+      Com<IDXGIFactory1> factory;
+
+      if (FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+        return false;
+
+      Com<IDXGIAdapter1> adapter;
+
+      for (UINT i = 0; ; i++) {
+        Com<IDXGIAdapter1> candidate;
+
+        if (FAILED(factory->EnumAdapters1(i, &candidate)))
+          break;
+
+        DXGI_ADAPTER_DESC1 adapterDesc;
+
+        if (SUCCEEDED(candidate->GetDesc1(&adapterDesc))
+         && adapterDesc.AdapterLuid.LowPart == luid.LowPart
+         && adapterDesc.AdapterLuid.HighPart == luid.HighPart) {
+          adapter = std::move(candidate);
+          break;
+        }
+      }
+
+      if (adapter == nullptr) {
+        Logger::warn("D3D11Device: No system DXGI adapter matches DXVK's adapter LUID");
+        return false;
+      }
+
+      if (FAILED(createDevice(adapter.ptr(), D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&s_device)))) {
+        Logger::warn("D3D11Device: D3D12CreateDevice failed for native shared textures");
+        return false;
+      }
+
+      s_failed = false;
+      Logger::info("D3D11Device: System D3D12 device created for native shared texture descriptions");
+    }
+
+    if (!s_device)
+      return false;
+
+    Com<ID3D12Resource> resource;
+    HRESULT hr = s_device->OpenSharedHandle(hResource, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
+
+    if (FAILED(hr)) {
+      Logger::warn(str::format("D3D11Device: System D3D12 cannot open shared handle ", hResource, ": hr ", std::hex, hr));
+      return false;
+    }
+
+    D3D12_RESOURCE_DESC d3d12 = resource->GetDesc();
+
+    if (d3d12.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+      Logger::warn(str::format("D3D11Device: Native shared resource has dimension ", d3d12.Dimension, ", only 2D textures are supported"));
+      return false;
+    }
+
+    pDesc->Width          = UINT(d3d12.Width);
+    pDesc->Height         = d3d12.Height;
+    pDesc->Depth          = 1;
+    pDesc->MipLevels      = d3d12.MipLevels;
+    pDesc->ArraySize      = d3d12.DepthOrArraySize;
+    pDesc->Format         = d3d12.Format;
+    pDesc->SampleDesc     = d3d12.SampleDesc;
+    pDesc->Usage          = D3D11_USAGE_DEFAULT;
+    pDesc->BindFlags      = 0;
+    if (d3d12.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+      pDesc->BindFlags |= D3D11_BIND_RENDER_TARGET;
+    if (d3d12.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+      pDesc->BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+    if (d3d12.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+      pDesc->BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+    if (!(d3d12.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+      pDesc->BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+    pDesc->CPUAccessFlags = 0;
+    // D3D12 does not report whether the texture carries a keyed mutex.
+    // Expose IDXGIKeyedMutex either way: for a native import it is a
+    // pass-through (AcquireSync returns at once, ReleaseSync waits for our
+    // writes), which is all a producer that syncs through a shared fence
+    // needs, and harmless for one that never asks for the interface.
+    pDesc->MiscFlags      = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    pDesc->TextureLayout  = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+    pDesc->NativeD3D11Handle = true;
+    return true;
+#else
+    return false;
+#endif
+  }
+
+
+  bool D3D11Device::IsWine() {
+#ifdef _WIN32
+    static const bool wine = ::GetProcAddress(::GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
+    return wine;
+#else
+    return true;
+#endif
+  }
+
+
   template<bool IsKmtHandle>
   HRESULT D3D11Device::OpenSharedResourceGeneric(
           HANDLE      hResource,
@@ -2756,6 +2922,24 @@ namespace dxvk {
   }
 
 
+  D3D11Options D3D11Device::CreateOptions(
+    const Rc<DxvkDevice>&             Device) {
+    D3D11Options result(Device->instance()->config());
+
+    // The layered stereo replay writes the eye's layer from the last
+    // pre-rasterization stage, which is usually the vertex shader
+    // (DxvkShaderCompileFlag::StereoLayer below). That needs
+    // shaderOutputLayer; without it, keep the per-eye passes.
+    if (result.stereo && result.stereoReplayLayered
+     && !Device->features().vk12.shaderOutputLayer) {
+      result.stereoReplayLayered = false;
+      Logger::warn("D3D11: stereo: shaderOutputLayer not supported, layered per-eye replay off (per-eye passes)");
+    }
+
+    return result;
+  }
+
+
   DxvkShaderOptions D3D11Device::GetShaderOptions(
     const Rc<DxvkDevice>&             Device,
     const D3D11Options&               Options) {
@@ -2772,6 +2956,13 @@ namespace dxvk {
 
     if (Options.forceSampleRateShading)
       result.flags.set(DxvkShaderCompileFlag::EnableSampleRateShading);
+
+    // Stereo re-keys the on-disk shader cache through the options hash
+    if (Options.stereo)
+      result.flags.set(DxvkShaderCompileFlag::StereoShift);
+
+    if (Options.stereo && Options.stereoReplayLayered)
+      result.flags.set(DxvkShaderCompileFlag::StereoLayer);
 
     return result;
   }

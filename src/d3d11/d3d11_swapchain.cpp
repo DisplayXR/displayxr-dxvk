@@ -1,6 +1,12 @@
+#include <cstdio>
+#include <cstdlib>
+#ifndef _WIN32
+#include <thread>
+#endif
 #include "d3d11_context_imm.h"
 #include "d3d11_device.h"
 #include "d3d11_swapchain.h"
+#include "d3d11_stereo_viewcb.h"
 
 #include "../dxvk/dxvk_latency_builtin.h"
 #include "../dxvk/dxvk_shader_spirv.h"
@@ -70,6 +76,76 @@ namespace dxvk {
     m_desc(*pDesc),
     m_device(pDevice->GetDXVKDevice()),
     m_frameLatencyCap(pDevice->GetOptions()->maxFrameLatency) {
+    if (pDevice->GetOptions()->stereo) {
+      const std::string& output = pDevice->GetOptions()->stereoOutput;
+
+      if (output == "left")
+        m_stereoMode = DxvkSwapchainStereoMode::Left;
+      else if (output == "right")
+        m_stereoMode = DxvkSwapchainStereoMode::Right;
+      else if (output == "anaglyph")
+        m_stereoMode = DxvkSwapchainStereoMode::Anaglyph;
+      else if (output == "sbs")
+        m_stereoMode = DxvkSwapchainStereoMode::SideBySide;
+      else {
+        Logger::warn(str::format("D3D11: Unknown stereo output mode '", output, "', using sbs"));
+        m_stereoMode = DxvkSwapchainStereoMode::SideBySide;
+      }
+    }
+
+    // Stereo fork (M2): OpenXR output lives with the swap chain because
+    // the runtime swapchain mirrors this back buffer's size, format and
+    // lifetime (ResizeBuffers recreates both), and Present is the hook.
+    // No XR call happens here; the session is bootstrapped lazily on the
+    // first Present, on the presenting thread.
+    if (pDevice->GetOptions()->stereoXr) {
+      if (pDevice->GetOptions()->stereo) {
+        m_stereoXr = new DxvkStereoXr(static_cast<ID3D11Device*>(pDevice),
+          [] (ID3D11Texture2D* pTexture) -> Rc<DxvkImage> {
+            auto texture = GetCommonTexture(pTexture);
+            return texture ? texture->GetImage() : Rc<DxvkImage>();
+          }, pDevice->GetOptions()->stereoXrRawViews,
+             pDevice->GetOptions()->stereoXrPan);
+
+        m_stereoXr->setViewScale(pDevice->GetOptions()->stereoXrViewScale);
+        m_stereoXr->setForceIpc(pDevice->GetOptions()->stereoXrForceIpc);
+        m_stereoXr->setComfortZone(pDevice->GetOptions()->stereoComfortZone);
+
+        if (pDevice->GetOptions()->stereoAuto2D)
+          m_stereoMonoProbe = std::make_shared<DxvkStereoMonoProbe>(m_device);
+
+        Logger::info(str::format("D3D11: Stereo automatic 2D ",
+          m_stereoMonoProbe != nullptr ? "on" : "off", " (d3d11.stereoAuto2D, DXVK_STEREO_AUTO_2D)"));
+
+        // Native Windows: the runtime presents into an overlay over this
+        // window (XR_DXR_win32_window_binding)
+        Com<IDXGIVkSurfaceFactory1> surfaceFactory;
+
+        if (SUCCEEDED(pSurfaceFactory->QueryInterface(__uuidof(IDXGIVkSurfaceFactory1),
+              reinterpret_cast<void**>(&surfaceFactory)))) {
+          HWND window = surfaceFactory->GetWindow();
+          bool ownWindow = window && pDevice->GetOptions()->stereoXrOwnWindow;
+
+          m_stereoXr->setWindow(window, ownWindow);
+
+          // Native Windows only: wineopenxr maps the D3D11 binding itself
+          if (pDevice->GetOptions()->stereoXrVulkan)
+            m_stereoXr->setVulkanDevice(m_device);
+
+          // The runtime may present into the window: no Vulkan surface on
+          // it unless XR fails (the presenter creates it on first use)
+          m_deferSurfaceForXr = ownWindow;
+        }
+      } else {
+        Logger::warn("D3D11: d3d11.stereoXr requires d3d11.stereo, ignoring");
+      }
+    }
+
+    // Stereo fork (M3): depth-driven auto-convergence + disparity
+    // ceiling. Also seeds the context with the fixed selection, since
+    // the context constructor reads the raw option (0 = unset).
+    InitStereoAutoConv();
+
     CreateFrameLatencyEvent();
     CreatePresenter();
     CreateBackBuffers();
@@ -388,9 +464,12 @@ namespace dxvk {
   }
 
 
-  Rc<DxvkImageView> D3D11SwapChain::GetBackBufferView() {
+  Rc<DxvkImageView> D3D11SwapChain::GetBackBufferView(
+          uint32_t                  Layer) {
     Rc<DxvkImage> image = GetCommonTexture(m_backBuffers[0].ptr())->GetImage();
 
+    // The composition buffer is only ever used for mono presentation,
+    // so a non-zero layer (the right eye) never reaches it.
     if (m_compositionBuffer)
       image = m_compositionBuffer;
 
@@ -401,10 +480,762 @@ namespace dxvk {
     key.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
     key.mipIndex = 0u;
     key.mipCount = 1u;
-    key.layerIndex = 0u;
+    key.layerIndex = Layer;
     key.layerCount = 1u;
 
     return image->createView(key);
+  }
+
+
+  bool D3D11SwapChain::IsStereoPresent() const {
+    // The back buffer may have stayed mono even in stereo mode
+    // (e.g. GDI-compatible swap chains), in which case there is
+    // no right eye to present.
+    return m_stereoMode != DxvkSwapchainStereoMode::None
+        && GetCommonTexture(m_backBuffers[0].ptr())->IsStereo();
+  }
+
+
+  void D3D11SwapChain::SubmitStereoXrFrame(
+          D3D11ImmediateContext*    pContext) {
+    if (m_stereoXr == nullptr)
+      return;
+
+    if (!m_stereoXr->isFailed()) {
+      // The whole OpenXR frame loop runs here, on the presenting thread,
+      // under the immediate context lock the caller holds, like hello_xr.
+      // Re-entrancy: wineopenxr's xrReleaseSwapchainImage calls
+      // IDXGIVkInteropDevice::FlushRenderingCommands, which takes this
+      // same lock again (D3D11VkInterop::FlushRenderingCommands) and does
+      // a synchronous ExecuteFlush; that is fine because the context lock
+      // is a RecursiveSpinlock (d3d10_multithread.h). It then locks the
+      // submission queue, which only stalls the CS thread, never us.
+      Rc<DxvkImage> backBuffer = GetCommonTexture(m_backBuffers[0].ptr())->GetImage();
+
+      // Automatic 2D: last probes' verdicts first (the views this frame
+      // submits follow them), then this frame's probe.
+      UpdateStereoAuto2D(pContext, backBuffer);
+
+      m_stereoXr->submitFrame(backBuffer, m_desc.Format,
+        [this, pContext] (const Rc<DxvkImage>& dstImage, const Rc<DxvkImage>& srcImage, DxvkStereoXrTransfer transfer) {
+          CopyStereoXrLayers(pContext, dstImage, srcImage, transfer);
+        });
+    }
+  }
+
+
+  void D3D11SwapChain::UpdateStereoAuto2D(
+          D3D11ImmediateContext*    pContext,
+    const Rc<DxvkImage>&            BackBuffer) {
+    if (m_stereoMonoProbe == nullptr || m_stereoXr->isFailed())
+      return;
+
+    // The session may have been recreated (back in 3D) under us
+    m_stereoFlatState.display_2d = m_stereoXr->isFlat2D() ? 1 : 0;
+
+    const dxr_flat_params& params = m_stereoMonoProbe->params();
+    dxr_flat_measurement m = { };
+
+    // DXVK_STEREO_AUTO2D_LOG=1 (diagnostic): every probe's verdict
+    static const bool logProbes = env::getEnvVar("DXVK_STEREO_AUTO2D_LOG") == "1";
+
+    // Every completed probe counts once, oldest first; never waits.
+    while (m_stereoMonoProbe->poll(m)) {
+      bool want2D = dxr_flat_update(&m_stereoFlatState, m.flat, &params) != 0;
+
+      if (unlikely(logProbes)) {
+        Logger::info(str::format("D3D11: Stereo automatic 2D probe: flat ", m.flat, " difference ", m.unshifted,
+          " best ", m.best, " at ", m.best_shift, " display_2d ", m_stereoFlatState.display_2d,
+          " sep ", m_stereoParams.sepL, "/", m_stereoParams.sepR, " sepY ", m_stereoParams.sepY));
+      }
+
+      if (want2D == bool(m_stereoFlatState.display_2d))
+        continue;
+
+      // A failed request is retried on the next probe that still wants it
+      if (!m_stereoXr->setFlat2D(want2D))
+        continue;
+
+      dxr_flat_commit(&m_stereoFlatState, want2D ? 1 : 0);
+
+      // One line per switch, never per frame
+      Logger::info(str::format("D3D11: Stereo automatic 2D: ",
+        want2D ? "the eyes show a flat picture, display switched to 2D"
+               : "the eyes show depth, display switched to 3D",
+        " (difference ", m.unshifted, ", best ", m.best, " at shift ", m.best_shift, " cells)"));
+    }
+
+    // Only while the session runs: the frames between would be wasted
+    if (!m_stereoXr->isRunning())
+      return;
+
+    // sample() owns the rate limit (100 ms on the CS thread's clock) and
+    // the layout round trip, and returns at once when the ring is full.
+    pContext->EmitCs([
+      cProbe = m_stereoMonoProbe,
+      cImage = BackBuffer
+    ] (DxvkContext* ctx) {
+      cProbe->sample(ctx, cImage);
+    });
+  }
+
+
+  void D3D11SwapChain::InitStereoAutoConv() {
+    const D3D11Options* options = m_parent->GetOptions();
+
+    if (!options->stereo)
+      return;
+
+    if (options->stereoAutoConvergence) {
+      // Task A's object. Its tunables are the vendored runtime structs
+      // (u_lift_autoconv), so each option maps onto the field of the
+      // same meaning; the reduction grid is fixed at GridWidth x
+      // GridHeight, d3d11.stereoAutoConvGrid has no counterpart.
+      m_stereoAutoConv = std::make_shared<DxvkStereoAutoConv>(m_device);
+
+      u_lift_autoconv_params& est = m_stereoAutoConv->estimatorParams();
+      est.percentile     = options->stereoAutoConvPercentile;
+      est.blend          = options->stereoAutoConvBlend;
+      est.far_exclude    = options->stereoAutoConvFarExclude;
+      est.min_confidence = options->stereoAutoConvMinConfidence;
+
+      u_lift_autoconv_filter_params& flt = m_stereoAutoConv->filterParams();
+      flt.tau_s          = options->stereoAutoConvTau;
+      flt.tau_cut_s      = options->stereoAutoConvTauCut;
+      flt.deadband       = options->stereoAutoConvDeadband;
+      flt.cut_jump       = options->stereoAutoConvCutJump;
+
+      m_stereoAutoConv->setRateHz(options->stereoAutoConvRateHz);
+      // §0: no scene depth for 2 s = tier 3; the same constant gates
+      // the pick in SelectConvergence
+      m_stereoAutoConv->setStaleTimeoutSeconds(StereoAutoLossSeconds);
+
+      if (options->stereoAutoConvGridW != DxvkStereoAutoConv::GridWidth
+       || options->stereoAutoConvGridH != DxvkStereoAutoConv::GridHeight) {
+        Logger::warn(str::format("D3D11SwapChain: d3d11.stereoAutoConvGrid ",
+          options->stereoAutoConvGridW, "x", options->stereoAutoConvGridH,
+          " ignored: the depth reduction grid is fixed at ",
+          DxvkStereoAutoConv::GridWidth, "x", DxvkStereoAutoConv::GridHeight));
+      }
+    }
+
+    // §6b: a ceiling with no budget at all is off
+    if (options->stereoDisparityBudget > 0.0f
+     || options->stereoDisparityBudgetBehind > 0.0f
+     || options->stereoDisparityBudgetFront > 0.0f) {
+      DxvkStereoCeilingBudget budget;
+      budget.total  = options->stereoDisparityBudget;
+      budget.behind = options->stereoDisparityBudgetBehind;
+      budget.front  = options->stereoDisparityBudgetFront;
+
+      m_stereoCeiling = std::make_unique<DxvkStereoCeiling>(budget);
+
+      // §6b: tau 1.5 s is the ceiling's own; the short constant after a
+      // confirmed cut is the convergence follower's tau_cut
+      m_stereoCeiling->setTimeConstants(StereoCeilingTauSeconds, options->stereoAutoConvTauCut);
+    }
+
+    // The context constructor seeded the push data with the raw
+    // option values, where convergence may now be the 0 sentinel.
+    // Re-seed with the fixed selection so frame 0 is sane; the first
+    // Present then runs the full selection.
+    auto context = m_parent->GetContext();
+    auto lock = context->LockContext();
+
+    StereoParams params;
+    params.sepL = -options->stereoSeparation;
+    params.sepR =  options->stereoSeparation;
+    params.convergence = options->GetFixedStereoConvergence();
+
+    context->SetStereoParams(params.sepL, params.sepR, params.convergence);
+    context->SetStereoPlane(0.0f, 0u);
+
+    m_stereoParams = params;
+    m_stereoParamsFromXr = false;
+    m_stereoParamsPushed = true;
+    m_stereoPlane = { };
+    m_stereoPlanePushed = true;
+
+    Logger::info(str::format("D3D11SwapChain: Stereo auto-convergence ",
+      m_stereoAutoConv != nullptr ? "on" : "off",
+      " (fallback ", options->stereoAutoConvFallback,
+      options->stereoConvergence > 0.0f
+        ? str::format(", explicit convergence ", options->stereoConvergence) : std::string(),
+      options->stereoUnitsPerMeter > 0.0f
+        ? str::format(", ", options->stereoUnitsPerMeter, " units/m") : std::string(),
+      m_stereoAutoConv != nullptr
+        ? str::format(", ", options->stereoAutoConvRateHz, " Hz, p", options->stereoAutoConvPercentile,
+            ", min confidence ", options->stereoAutoConvMinConfidence) : std::string(),
+      "), disparity ceiling ",
+      m_stereoCeiling != nullptr
+        ? str::format("budget ", options->stereoDisparityBudget,
+            " (behind ", options->stereoDisparityBudgetBehind,
+            ", front ", options->stereoDisparityBudgetFront, ")")
+        : std::string("off")));
+  }
+
+
+  void D3D11SwapChain::UpdateStereoParams(
+          D3D11ImmediateContext*    pContext) {
+    // M2 step 3 + M3: feed the shift for the next frame's draws (one
+    // frame of latency) into the shared push data. Separation comes
+    // from the located views × gain while the XR session runs, else
+    // from the option; the convergence source follows §0 of
+    // the stereo design notes (SelectConvergence); the
+    // disparity ceiling (§6b) scales the separation over every source.
+    // Called from PresentImage under the context lock, after EndFrame
+    // (which published this frame's scene depth pick) and the XR submit.
+    const D3D11Options* options = m_parent->GetOptions();
+
+    if (!options->stereo)
+      return;
+
+    // The parameters pushed so far are the ones the frame that just ended drew with
+    pContext->RotateStereoPrevParams();
+
+    auto now = StereoClock::now();
+
+    float dt = 0.0f;
+
+    if (m_stereoLastUpdate != StereoClock::time_point())
+      dt = std::chrono::duration<float>(now - m_stereoLastUpdate).count();
+
+    m_stereoLastUpdate = now;
+
+    // Separation source (unchanged from M2): located views × gain
+    DxvkStereoXrParams xrParams = { };
+
+    if (m_stereoXr != nullptr)
+      xrParams = m_stereoXr->getStereoParams();
+
+    bool sepFromXr = xrParams.valid;
+
+    float sepL = -options->stereoSeparation;
+    float sepR =  options->stereoSeparation;
+    float sepY = 0.0f;
+
+    if (sepFromXr) {
+      float gain = options->stereoXrSeparationGain;
+
+      // XR_DXR_stereo_comfort: never more separation than the runtime's
+      // comfort zone allows for content at infinity
+      if (options->stereoComfort && xrParams.comfortValid)
+        gain = ApplyStereoComfort(xrParams, gain);
+
+      sepL = xrParams.sepL * gain;
+      sepR = xrParams.sepR * gain;
+
+      // Same gain as the horizontal pan, so the scene moves alike both ways
+      if (options->stereoVertical)
+        sepY = xrParams.sepY * gain;
+    }
+
+    // Scene depth pick (B) → estimator sample (A), rate limited by A
+    // Debug: fixed per-eye values "sepL,sepR,sepY" to reproduce a tracked head with nobody at the panel
+    {
+      // "@<file>": the file is re-read twice a second and may add a fourth value, the debug flags
+      static const char* dbg = std::getenv("DXVK_STEREO_DEBUG_SEP");
+      static float a = 0.0f, b = 0.0f, c = 0.0f;
+      static int have = -1;
+      static uint32_t tick = 0u;
+      if (dbg != nullptr && dbg[0] == '@') {
+        if (!(tick++ % 30u)) {
+          if (FILE* f = std::fopen(dbg + 1, "r")) {
+            unsigned flags = 0u;
+            int n = std::fscanf(f, "%f,%f,%f,%u", &a, &b, &c, &flags);
+            std::fclose(f);
+            have = n >= 3 ? 1 : 0;
+            g_stereoDebugFlags.store(n >= 4 ? flags : 0u, std::memory_order_relaxed);
+          }
+        }
+      } else if (have < 0) {
+        have = (dbg != nullptr && std::sscanf(dbg, "%f,%f,%f", &a, &b, &c) == 3) ? 1 : 0;
+      }
+      if (have > 0) {
+        sepL = a; sepR = b; sepY = c;
+      }
+    }
+
+    SampleSceneDepth(pContext, now);
+
+    // Estimator result (A), once per Present
+    PollStereoAutoConv();
+
+    // §0 precedence
+    StereoSelection selection = SelectConvergence(xrParams, now);
+
+    // §6b ceiling over the unscaled separation
+    float scale = UpdateStereoCeiling(sepL, sepR, dt);
+
+    StereoParams params;
+    params.sepL = sepL * scale;
+    params.sepR = sepR * scale;
+    params.sepY = sepY * scale;
+    params.convergence = selection.convergence;
+
+    // Only changes get pushed; pushData is sticky context state
+    if (!m_stereoParamsPushed || !(params == m_stereoParams)) {
+      pContext->SetStereoParams(params.sepL, params.sepR, params.convergence, params.sepY);
+      m_stereoParams = params;
+      m_stereoParamsPushed = true;
+    }
+
+    m_stereoParamsFromXr = sepFromXr;
+
+    if (!m_stereoPlanePushed
+     || m_stereoPlane.dc != selection.dc
+     || m_stereoPlane.mode != selection.mode) {
+      pContext->SetStereoPlane(selection.dc, selection.mode);
+      m_stereoPlane.dc = selection.dc;
+      m_stereoPlane.mode = selection.mode;
+      m_stereoPlanePushed = true;
+    }
+
+    LogStereoState(selection, params, sepFromXr, now);
+  }
+
+
+  void D3D11SwapChain::SampleSceneDepth(
+          D3D11ImmediateContext*    pContext,
+          StereoClock::time_point   Now) {
+    // §3: EndFrame already closed the scene depth frame for this
+    // Present (PresentImage: EndFrame → XR submit → here), so the pick
+    // is the frame that just ended: its most depth-tested screen-sized
+    // DSV with a detected Z convention (1 = reverse-Z, 2 = forward-Z).
+    // It is NOT rotated again here - a second rotation closes an empty
+    // frame and drops the pick.
+    const D3D11SceneDepthPick& pick = pContext->GetSceneDepthPick();
+
+    if (pick.image == nullptr || pick.mode == 0u)
+      return;
+
+    m_stereoLastPick = Now;
+    m_stereoPickExtent = { pick.extent.width, pick.extent.height };
+    m_stereoPickDraws = pick.depthTestedDraws;
+
+    if (m_stereoAutoConv == nullptr)
+      return;
+
+    // §4: the reduction is recorded on the CS thread, after this
+    // frame's last draw and before the next frame's first, so the
+    // image holds the finished frame; the captured Rc keeps it (and
+    // the estimator) alive until the lambda ran. sample() does the
+    // layout round trip itself and owns the rate limit (RateHz on the
+    // CS thread's clock: one gate, so two clocks never disagree) - it
+    // returns at once when the period has not elapsed, the readback
+    // ring is full, or the image cannot be sampled.
+    pContext->EmitCs([
+      cAutoConv = m_stereoAutoConv,
+      cImage    = pick.image,
+      cMode     = pick.mode
+    ] (DxvkContext* ctx) {
+      cAutoConv->sample(ctx, cImage, cMode);
+    });
+  }
+
+
+  void D3D11SwapChain::PollStereoAutoConv() {
+    if (m_stereoAutoConv == nullptr)
+      return;
+
+    float dc = 0.0f;
+    uint32_t mode = 0u;
+    DxvkStereoAutoConvStats stats = { };
+
+    // Once per Present: consumes the landed samples and steps the
+    // temporal filter. true = a plane to deliver (locked, convention
+    // known, a sample within the stale timeout). The first lock is
+    // gated by the estimator's own min_confidence; after it the
+    // filter holds rather than emitting an unconfident value, so a
+    // later false is the loss state of §0 tier 3, not a flicker.
+    bool usable = m_stereoAutoConv->poll(dc, mode, stats);
+
+    // Stats are meaningful before the lock too (the INFO line)
+    m_stereoAutoStats = stats;
+
+    if (usable && (mode == 0u || !(dc == dc)))
+      usable = false;
+
+    if (usable && !m_stereoAutoUsable) {
+      Logger::info(str::format("D3D11SwapChain: stereo autoconv: ",
+        stats.measurements <= 1u ? "first lock" : "lock",
+        " mode=", GetStereoModeName(mode), " dc=", dc, " h=", stats.h,
+        " conf=", stats.confidence, " range=", stats.rangeMin, "..", stats.rangeMax,
+        " depth=", stats.depthWidth, "x", stats.depthHeight));
+    }
+
+    if (usable) {
+      m_stereoAutoDc = dc;
+      m_stereoAutoMode = mode;
+    }
+
+    m_stereoAutoUsable = usable;
+  }
+
+
+  D3D11SwapChain::StereoSelection D3D11SwapChain::SelectConvergence(
+    const DxvkStereoXrParams&       XrParams,
+          StereoClock::time_point   Now) const {
+    // §0, highest first. Everything above the estimator is semantic
+    // knowledge and is expressed in w units (mode 0); only the
+    // estimator delivers a depth-buffer plane (modes 1/2).
+    const D3D11Options* options = m_parent->GetOptions();
+
+    StereoSelection result;
+
+    // 1a. Explicit override on the XR path. Honoured whenever XR is
+    //     configured, not only while the views are valid: it is an
+    //     explicit value and should not flap with the session.
+    if (m_stereoXr != nullptr && options->stereoXrConvergenceOverride > 0.0f) {
+      result.convergence = options->stereoXrConvergenceOverride;
+      result.source = StereoConvSource::Override;
+      return result;
+    }
+
+    // 1b. Explicit config
+    if (options->stereoConvergence > 0.0f) {
+      result.convergence = options->stereoConvergence;
+      result.source = StereoConvSource::Config;
+      return result;
+    }
+
+    // 1c. Tracked viewer distance in known units
+    if (XrParams.valid
+     && options->stereoUnitsPerMeter > 0.0f
+     && XrParams.convergenceMeters > 0.0f) {
+      result.convergence = XrParams.convergenceMeters * options->stereoUnitsPerMeter;
+      result.source = StereoConvSource::XrUnits;
+      return result;
+    }
+
+    // 2. The estimator, while it delivers (poll: locked, convention
+    //    known, not stale) and while scene depth keeps being picked.
+    //    No pick for 2 s (nothing stereo-tagged with a detected Z
+    //    convention) drops to the fixed tier; the estimator's own
+    //    stale timeout uses the same constant.
+    bool autoUsable = m_stereoAutoConv != nullptr
+      && m_stereoAutoUsable
+      && m_stereoAutoMode != 0u
+      && m_stereoLastPick != StereoClock::time_point()
+      && std::chrono::duration<float>(Now - m_stereoLastPick).count() < StereoAutoLossSeconds;
+
+    if (autoUsable) {
+      result.dc = m_stereoAutoDc;
+      result.mode = m_stereoAutoMode;
+      // Unused by the shader in modes 1/2; keeps the push data sane
+      // if the mode is ever reset to 0 without a new convergence.
+      result.convergence = options->stereoAutoConvFallback;
+      result.source = StereoConvSource::Auto;
+      return result;
+    }
+
+    // 3. Fixed
+    result.convergence = options->stereoAutoConvFallback;
+    result.source = StereoConvSource::Fixed;
+    return result;
+  }
+
+
+  float D3D11SwapChain::ApplyStereoComfort(
+    const DxvkStereoXrParams&       Params,
+          float                     Gain) {
+    float cap = Params.comfortGainCap;
+    float applied = (cap > 0.0f && cap < Gain) ? cap : Gain;
+
+    // The ceiling takes the zone as its budget (0 switches a term off,
+    // which is what an unbounded behind side means)
+    if (m_stereoCeiling != nullptr) {
+      DxvkStereoCeilingBudget budget;
+      bool behindFinite = std::isfinite(Params.comfortBudgetBehind);
+      budget.front  = Params.comfortBudgetFront;
+      budget.behind = behindFinite ? Params.comfortBudgetBehind : 0.0f;
+      budget.total  = behindFinite ? budget.front + budget.behind : 0.0f;
+      m_stereoCeiling->setBudget(budget);
+    }
+
+    // One line when the comfort source starts, then on a 10 % change of the
+    // applied gain or a 5 cm change of the viewer distance
+    bool log = !m_stereoComfortLogged
+      || std::abs(applied - m_stereoComfortGain) > 0.1f * m_stereoComfortGain
+      || std::abs(Params.comfortViewerMeters - m_stereoComfortViewer) > 0.05f;
+
+    if (log) {
+      Logger::info(str::format("D3D11SwapChain: stereo comfort: viewer ", Params.comfortViewerMeters,
+        " m, gain ", applied, " (option ", Gain, ", zone cap ", cap, "), budget front ",
+        Params.comfortBudgetFront, " behind ", Params.comfortBudgetBehind, " of the width"));
+      m_stereoComfortLogged = true;
+      m_stereoComfortGain = applied;
+      m_stereoComfortViewer = Params.comfortViewerMeters;
+    }
+
+    return applied;
+  }
+
+
+  float D3D11SwapChain::UpdateStereoCeiling(
+          float                     SepL,
+          float                     SepR,
+          float                     DeltaSeconds) {
+    m_stereoSpreadValid = false;
+
+    if (m_stereoCeiling == nullptr) {
+      m_stereoCeilingScale = 1.0f;
+      m_stereoCeilingEngaged = false;
+      return 1.0f;
+    }
+
+    // §6b: the spread follows from the separation and the estimator's
+    // last histogram - p98 (near), p2 (far) and the delivered plane,
+    // all in raw nearness (the ratios are convention-free). For the
+    // auto source planeNearness IS the pushed plane. For an explicit
+    // source (mode 0, w units) the histogram cannot be related to the
+    // pushed value without the engine's near plane, so the spread is
+    // measured about the estimator's own plane instead - exact when
+    // the explicit value agrees with it, an approximation otherwise,
+    // flagged "(est)" in the INFO line.
+    const DxvkStereoAutoConvStats& stats = m_stereoAutoStats;
+
+    DxvkStereoSpread spread;
+
+    if (m_stereoAutoConv != nullptr && stats.locked && stats.measurements != 0u) {
+      spread = DxvkStereoCeiling::computeSpread(SepL, SepR,
+        stats.nearNearness, stats.farNearness, stats.planeNearness);
+
+      // computeSpread returns all zero for a degenerate plane
+      m_stereoSpreadValid = stats.planeNearness > 0.0f;
+      m_stereoSpread = spread;
+    }
+
+    // With no measurable spread the rule yields s* = 1 and the
+    // follower releases on its own time constant.
+    float scale = m_stereoCeiling->update(spread, stats.cuts, DeltaSeconds);
+
+    if (!(scale > 0.0f) || scale > 1.0f)
+      scale = 1.0f;
+
+    m_stereoCeilingScale = scale;
+    m_stereoCeilingEngaged = m_stereoCeiling->engaged();
+    return scale;
+  }
+
+
+  void D3D11SwapChain::LogStereoState(
+    const StereoSelection&          Selection,
+    const StereoParams&             Params,
+          bool                      SepFromXr,
+          StereoClock::time_point   Now) {
+    // §6b: engage / release edges get their own line, at once
+    bool nowEngaged = false;
+
+    if (m_stereoCeiling != nullptr && m_stereoCeiling->takeTransition(nowEngaged)) {
+      const DxvkStereoCeilingBudget& budget = m_stereoCeiling->budget();
+
+      Logger::info(str::format("D3D11SwapChain: stereo ceiling: ",
+        nowEngaged ? "engaged" : "released",
+        " spread=", m_stereoSpread.total,
+        " (front ", m_stereoSpread.inFront, " behind ", m_stereoSpread.behind,
+        Selection.mode == 0u ? ", est" : "", ")",
+        " budget=", budget.total, " (behind ", budget.behind, " front ", budget.front, ")",
+        " scale=", m_stereoCeilingScale, " target=", m_stereoCeiling->target(),
+        " source=", SepFromXr ? "xr" : "option"));
+    }
+
+    // §6: INFO ≤ 1 Hz, and at once on a source change
+    constexpr float InfoPeriodSeconds = 1.0f;
+
+    bool changed = !m_stereoLoggedOnce
+      || Selection.source != m_stereoLoggedSource;
+
+    if (!changed
+     && m_stereoLastInfo != StereoClock::time_point()
+     && std::chrono::duration<float>(Now - m_stereoLastInfo).count() < InfoPeriodSeconds)
+      return;
+
+    m_stereoLastInfo = Now;
+    m_stereoLoggedSource = Selection.source;
+    m_stereoLoggedOnce = true;
+
+    const DxvkStereoAutoConvStats& stats = m_stereoAutoStats;
+
+    std::string ceiling = "off";
+
+    if (m_stereoCeiling != nullptr) {
+      ceiling = m_stereoCeilingEngaged
+        ? str::format("engaged scale=", m_stereoCeilingScale)
+        : std::string("idle");
+    }
+
+    std::string spread = "n/a";
+
+    if (m_stereoSpreadValid) {
+      spread = str::format(m_stereoSpread.inFront, "/", m_stereoSpread.behind, "/", m_stereoSpread.total,
+        Selection.mode == 0u ? "(est)" : "");
+    }
+
+    Logger::info(str::format("D3D11SwapChain: stereo autoconv: source=", GetStereoSourceName(Selection.source),
+      " mode=", GetStereoModeName(Selection.mode),
+      Selection.mode != 0u
+        ? str::format(" dc=", Selection.dc)
+        : str::format(" conv=", Selection.convergence),
+      " h=", stats.h, " conf=", stats.confidence, " cuts=", stats.cuts,
+      " samples=", stats.samples, " held=", stats.held, "/", stats.measurements,
+      stats.fast ? " fast" : "", stats.stale ? " stale" : "",
+      " sep=", SepFromXr ? "xr" : "option", "(", Params.sepL, "/", Params.sepR, ") sepY=", Params.sepY,
+      " ceiling=", ceiling,
+      " spread=", spread,
+      m_stereoPickExtent.width != 0u
+        ? str::format(" dsv=", m_stereoPickExtent.width, "x", m_stereoPickExtent.height,
+            "/", m_stereoPickDraws, "draws")
+        : std::string()));
+  }
+
+
+  const char* D3D11SwapChain::GetStereoSourceName(StereoConvSource Source) {
+    switch (Source) {
+      case StereoConvSource::Override: return "override";
+      case StereoConvSource::Config:   return "config";
+      case StereoConvSource::XrUnits:  return "xr-units";
+      case StereoConvSource::Auto:     return "auto";
+      case StereoConvSource::Fixed:    return "fixed";
+    }
+
+    return "unknown";
+  }
+
+
+  const char* D3D11SwapChain::GetStereoModeName(uint32_t Mode) {
+    switch (Mode) {
+      case 1u: return "rev-z";
+      case 2u: return "fwd-z";
+      default: return "w";
+    }
+  }
+
+
+  void D3D11SwapChain::CopyStereoXrLayers(
+          D3D11ImmediateContext*    pContext,
+    const Rc<DxvkImage>&            DstImage,
+    const Rc<DxvkImage>&            SrcImage,
+          DxvkStereoXrTransfer      Transfer) {
+    if (Transfer == DxvkStereoXrTransfer::Blit) {
+      BlitStereoXrLayers(pContext, DstImage, SrcImage);
+      return;
+    }
+
+    // Layer i of the two-layer back buffer -> layer i of the runtime
+    // image. The public CopySubresourceRegion cannot address layer 1
+    // of a stereo-tagged texture, hence the internal copy. A mono back
+    // buffer (GDI-compatible swap chains) gets broadcast to both eyes.
+    // The bytes pass through unchanged; DxvkStereoXr only picks this
+    // path for UNORM/SRGB siblings, where the format it declared to the
+    // runtime decides how they are read.
+    uint32_t dstLayers = std::min(2u, DstImage->info().numLayers);
+    uint32_t srcLayers = std::min(2u, SrcImage->info().numLayers);
+
+    VkExtent3D extent;
+    extent.width  = std::min(DstImage->info().extent.width,  SrcImage->info().extent.width);
+    extent.height = std::min(DstImage->info().extent.height, SrcImage->info().extent.height);
+    extent.depth  = 1u;
+
+    pContext->EmitCs([
+      cDstImage  = DstImage,
+      cSrcImage  = SrcImage,
+      cDstLayers = dstLayers,
+      cSrcLayers = srcLayers,
+      cExtent    = extent
+    ] (DxvkContext* ctx) {
+      if (cDstLayers == 2u && cSrcLayers == 2u) {
+        VkImageSubresourceLayers dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 2u };
+        VkImageSubresourceLayers srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 2u };
+
+        ctx->copyImage(
+          cDstImage, dstSubresource, VkOffset3D { 0, 0, 0 },
+          cSrcImage, srcSubresource, VkOffset3D { 0, 0, 0 },
+          cExtent);
+      } else {
+        for (uint32_t i = 0; i < cDstLayers; i++) {
+          VkImageSubresourceLayers dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, i, 1u };
+          VkImageSubresourceLayers srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, std::min(i, cSrcLayers - 1u), 1u };
+
+          ctx->copyImage(
+            cDstImage, dstSubresource, VkOffset3D { 0, 0, 0 },
+            cSrcImage, srcSubresource, VkOffset3D { 0, 0, 0 },
+            cExtent);
+        }
+      }
+    });
+
+    // Get the copy onto the CS queue now: wineopenxr's release drains the
+    // Vulkan queue with a synchronous flush, and that flush only waits for
+    // what has already been emitted. Same flush PresentImage issued above.
+    // A Vulkan session needs it on the queue before the release itself.
+    pContext->ExecuteFlush(GpuFlushType::ExplicitFlush,
+      nullptr, m_parent->Is11on12Device() || m_stereoXr->usesVulkanBinding());
+  }
+
+
+  void D3D11SwapChain::BlitStereoXrLayers(
+          D3D11ImmediateContext*    pContext,
+    const Rc<DxvkImage>&            DstImage,
+    const Rc<DxvkImage>&            SrcImage) {
+    // Layer i of the back buffer -> layer i of the runtime image through
+    // the swap chain blitter, for back buffers the runtime image cannot
+    // take by a raw copy (no sRGB sibling such as R10G10B10A2_UNORM, or
+    // another channel order). The destination views carry the runtime
+    // image's own format, so with an sRGB image the attachment encodes
+    // on write and the shader decodes the game's display-encoded source
+    // first (DxvkSwapchainBlitter::blitLayer). Same mono broadcast and
+    // the same flush as the copy path.
+    uint32_t dstLayers = std::min(2u, DstImage->info().numLayers);
+    uint32_t srcLayers = std::min(2u, SrcImage->info().numLayers);
+
+    std::array<Rc<DxvkImageView>, 2> dstViews = { };
+    std::array<Rc<DxvkImageView>, 2> srcViews = { };
+
+    for (uint32_t i = 0; i < dstLayers; i++) {
+      DxvkImageViewKey dstKey;
+      dstKey.viewType   = VK_IMAGE_VIEW_TYPE_2D;
+      dstKey.usage      = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      dstKey.format     = DstImage->info().format;
+      dstKey.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
+      dstKey.mipIndex   = 0u;
+      dstKey.mipCount   = 1u;
+      dstKey.layerIndex = i;
+      dstKey.layerCount = 1u;
+
+      // Same view the present path samples the back buffer through
+      DxvkImageViewKey srcKey;
+      srcKey.viewType   = VK_IMAGE_VIEW_TYPE_2D;
+      srcKey.usage      = VK_IMAGE_USAGE_SAMPLED_BIT;
+      srcKey.format     = SrcImage->info().format;
+      srcKey.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
+      srcKey.mipIndex   = 0u;
+      srcKey.mipCount   = 1u;
+      srcKey.layerIndex = std::min(i, srcLayers - 1u);
+      srcKey.layerCount = 1u;
+
+      dstViews[i] = DstImage->createView(dstKey);
+      srcViews[i] = SrcImage->createView(srcKey);
+    }
+
+    pContext->EmitCs([
+      cBlitter  = m_blitter,
+      cDstViews = std::move(dstViews),
+      cSrcViews = std::move(srcViews),
+      cLayers   = dstLayers
+    ] (DxvkContext* ctx) {
+      // As the present does: hand the command list to the blitter, which
+      // records its own barriers and render pass; the context re-binds
+      // its state for whatever the game records next.
+      auto contextObjects = ctx->beginExternalRendering();
+
+      for (uint32_t i = 0; i < cLayers; i++)
+        cBlitter->blitLayer(contextObjects, cDstViews[i], cSrcViews[i]);
+    });
+
+    // Synchronous for a Vulkan session, as in CopyStereoXrLayers
+    pContext->ExecuteFlush(GpuFlushType::ExplicitFlush,
+      nullptr, m_parent->Is11on12Device() || m_stereoXr->usesVulkanBinding());
   }
 
 
@@ -418,6 +1249,35 @@ namespace dxvk {
     immediateContext->EndFrame(m_latency);
     immediateContext->ExecuteFlush(GpuFlushType::ExplicitFlush,
       nullptr, m_parent->Is11on12Device());
+
+    // Stereo fork (M2): hand both eye layers to the OpenXR runtime.
+    // Placed before the WSI acquire so an occluded game window never
+    // starves the XR frame loop. The game's own present below is kept
+    // as-is (stereoOutput=left for XR runs).
+    SubmitStereoXrFrame(immediateContext);
+
+    // Stereo fork (M3): per-Present selection of the convergence
+    // source, estimator sampling and the disparity ceiling. Runs
+    // with XR off too (auto-convergence applies to the SBS path).
+    UpdateStereoParams(immediateContext);
+
+    // Native Windows, XR owns the window: the runtime presents the woven
+    // image into it, the game's own present stays off. Like an occluded
+    // present the frame ID is not advanced (the frame latency semaphore
+    // stays consistent), but the game sees S_OK and keeps rendering.
+    // xrWaitFrame paces the loop once the session runs; before that, a
+    // short sleep keeps the game from spinning.
+    if (m_stereoXr != nullptr && m_stereoXr->presentsToWindow()) {
+      if (!m_stereoXr->isRunning()) {
+#ifdef _WIN32
+        ::Sleep(16);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+#endif
+      }
+
+      return S_OK;
+    }
 
     m_presenter->setSyncInterval(SyncInterval);
 
@@ -480,6 +1340,11 @@ namespace dxvk {
 
     m_frameId += 1;
 
+    // Stereo mode: present both eye layers of the D3D11 back buffer.
+    // Incremental present is disabled in that case, so the source is
+    // always the back buffer itself and never the composition buffer.
+    bool stereo = IsStereoPresent();
+
     // Present from CS thread so that we don't
     // have to synchronize with it first.
     DxvkImageViewKey viewInfo = { };
@@ -496,7 +1361,9 @@ namespace dxvk {
       cDevice         = m_device,
       cBlitter        = m_blitter,
       cBackBuffer     = backBuffer->createView(viewInfo),
-      cSwapImage      = GetBackBufferView(),
+      cSwapImage      = GetBackBufferView(0u),
+      cSwapImageR     = stereo ? GetBackBufferView(1u) : Rc<DxvkImageView>(),
+      cStereoMode     = stereo ? m_stereoMode : DxvkSwapchainStereoMode::None,
       cSync           = sync,
       cPresenter      = m_presenter,
       cLatency        = m_latency,
@@ -519,8 +1386,13 @@ namespace dxvk {
       // swap chain and render the HUD if we have one.
       auto contextObjects = ctx->beginExternalRendering();
 
-      cBlitter->present(contextObjects, cClearColor,
-        cBackBuffer, cDstRect, cSwapImage, cSrcRect);
+      if (cStereoMode != DxvkSwapchainStereoMode::None) {
+        cBlitter->presentStereo(contextObjects, cClearColor,
+          cBackBuffer, cDstRect, cSwapImage, cSwapImageR, cSrcRect, cStereoMode);
+      } else {
+        cBlitter->present(contextObjects, cClearColor,
+          cBackBuffer, cDstRect, cSwapImage, cSrcRect);
+      }
 
       // Submit current command list and present
       ctx->synchronizeWsi(cSync);
@@ -584,7 +1456,7 @@ namespace dxvk {
 
   void D3D11SwapChain::CreatePresenter() {
     PresenterDesc presenterDesc = { };
-    presenterDesc.deferSurfaceCreation = m_parent->GetOptions()->deferSurfaceCreation;
+    presenterDesc.deferSurfaceCreation = m_parent->GetOptions()->deferSurfaceCreation || m_deferSurfaceForXr;
 
     m_presenter = new Presenter(m_device, m_frameLatencySignal, presenterDesc, [
       cAdapter  = m_device->adapter(),
@@ -607,6 +1479,11 @@ namespace dxvk {
 
 
   void D3D11SwapChain::CreateBackBuffers() {
+    // Stereo fork (M2): the runtime swapchain mirrors the back buffer,
+    // drop it here and let the next Present recreate it at the new size.
+    if (m_stereoXr != nullptr)
+      m_stereoXr->notifyBackBufferChange();
+
     // Explicitly destroy current swap image before
     // creating a new one to free up resources
     m_backBuffers.clear();
@@ -1095,6 +1972,12 @@ namespace dxvk {
   bool D3D11SwapChain::UseIncrementalPresent(
     const DXGI_PRESENT_PARAMETERS* pPresentParameters) const {
     if (!pPresentParameters)
+      return false;
+
+    // Stereo presentation always redraws both eyes in full. The
+    // composition buffer is a single-layer image and the dirty
+    // rect bookkeeping knows nothing about eyes.
+    if (IsStereoPresent())
       return false;
 
     if (pPresentParameters->DirtyRectsCount) {

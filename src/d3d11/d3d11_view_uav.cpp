@@ -123,7 +123,26 @@ namespace dxvk {
       m_info.Image.NumLevels = viewInfo.mipCount;
       m_info.Image.NumLayers = viewInfo.layerCount;
 
-      m_imageView = GetCommonTexture(pResource)->GetImage()->createView(viewInfo);
+      // On a stereo-tagged texture this stays a single-layer (layer 0)
+      // view, see the SRV counterpart. Per-eye replay substitutes the
+      // layer views created below; the counter buffer is shared.
+      m_imageView = texture->GetImage()->createView(viewInfo);
+
+      if (texture->IsStereo() && viewInfo.layerIndex == 0u && viewInfo.layerCount == 1u) {
+        for (uint32_t i = 0; i < m_layerViews.size(); i++) {
+          DxvkImageViewKey layerInfo = viewInfo;
+          layerInfo.layerIndex = i;
+
+          m_layerViews[i] = texture->GetImage()->createView(layerInfo);
+        }
+      } else if (texture->IsStereoArray()) {
+        // Per-eye array: the right eye's slices follow the application's
+        DxvkImageViewKey rightInfo = viewInfo;
+        rightInfo.layerIndex += texture->Desc()->ArraySize;
+
+        m_layerViews[0] = m_imageView;
+        m_layerViews[1] = texture->GetImage()->createView(rightInfo);
+      }
     }
   }
   
@@ -137,6 +156,7 @@ namespace dxvk {
     m_bufferView = nullptr;
     m_counterView = nullptr;
     m_imageView = nullptr;
+    m_layerViews = { };
   }
   
   

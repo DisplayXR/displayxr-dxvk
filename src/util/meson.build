@@ -25,6 +25,8 @@ util_src = files([
   'sha1/sha1.c',
   'sha1/sha1_util.cpp',
 
+  'stereo/u_lift_autoconv.c',
+
   'sync/sync_recursive.cpp',
   'sync/sync_scoped.cpp',
 ])

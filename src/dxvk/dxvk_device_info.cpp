@@ -895,6 +895,10 @@ namespace dxvk {
       ENABLE_FEATURE(vk11, shaderDrawParameters, true),
       ENABLE_FEATURE(vk11, storageBuffer16BitAccess, true),
       ENABLE_FEATURE(vk11, storagePushConstant16, false),
+      /* Multiview for stereo rendering (DXVK_STEREO), optional */
+      ENABLE_FEATURE(vk11, multiview, false),
+      ENABLE_FEATURE(vk11, multiviewGeometryShader, false),
+      ENABLE_FEATURE(vk11, multiviewTessellationShader, false),
 
       ENABLE_FEATURE(vk12, bufferDeviceAddress, true),
       ENABLE_FEATURE(vk12, descriptorIndexing, true),

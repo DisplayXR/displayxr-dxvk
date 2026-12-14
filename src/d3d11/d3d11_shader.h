@@ -33,6 +33,51 @@ namespace dxvk {
     float maxTessFactor = 0.0f;
   };
 
+  /** Stereo push data, shared between all graphics stages.
+   *
+   * Lives in the shared push data block immediately after the
+   * built-in dword that the backend declares at offset 0 (24 bytes
+   * at offset 4, within the 32-byte shared block). The shift applied
+   * to the clip-space position of the last pre-rasterization stage
+   * is x += sep[view] * (w - w_c) and y += sepY * (w - w_c), where the
+   * convergence depth w_c
+   * depends on the plane mode (M3-AUTOCONV-DESIGN.md, section 2):
+   *   mode 0: w_c = convergence            (explicit depth in w units)
+   *   mode 1: w_c = z / dc                 (reverse-Z depth buffer)
+   *   mode 2: w_c = (z - w) / (dc - 1)     (forward-Z depth buffer)
+   * dc is the depth-buffer value of the plane. Modes 1 and 2 fall back
+   * to mode 0 in the shader when dc <= 0, or dc == 1 for mode 2.
+   */
+  struct D3D11StereoPushData {
+    /// Separation for the left eye (view 0), in clip units per w
+    float sepL = 0.0f;
+    /// Separation for the right eye (view 1), in clip units per w
+    float sepR = 0.0f;
+    /// Depth (w) at which the two eyes converge, mode 0
+    float convergence = 0.0f;
+    /// Vertical separation, both eyes (the viewer's height over the
+    /// display centre), in clip units per w
+    float sepY = 0.0f;
+    /// Depth-buffer value of the convergence plane, modes 1 and 2
+    float dc = 0.0f;
+    /// Plane mode: 0 = convergence, 1 = reverse-Z, 2 = forward-Z
+    uint32_t mode = 0u;
+  };
+
+  /// Offset of D3D11StereoPushData within the shared push data block
+  constexpr uint32_t D3D11StereoPushDataOffset = sizeof(uint32_t);
+
+  /** Per-stage stereo push data
+   *
+   * Declared at offset 0 of the local push data block of vertex,
+   * domain and geometry shaders. Non-zero only in the last stage
+   * that runs before rasterization, so that the shift is applied
+   * exactly once per vertex.
+   */
+  struct D3D11StereoStagePushData {
+    uint32_t applyShift = 0u;
+  };
+
   /** Specialization constants */
   struct D3D11SpecData {
     uint32_t sampleCount = 0u;

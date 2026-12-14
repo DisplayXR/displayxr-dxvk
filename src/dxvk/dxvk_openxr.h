@@ -43,6 +43,7 @@ namespace dxvk {
     bool m_loadedOxrApi      = false;
     bool m_initializedInsExt = false;
     bool m_initializedDevExt = false;
+    bool m_queryingNative    = false;
 
     DxvkExtensionList m_insExtensions;
     DxvkExtensionList m_devExtensions;
@@ -55,6 +56,10 @@ namespace dxvk {
       const std::string&              str) const;
     
     bool loadFunctions();
+
+    bool queryNativeRuntime(
+            DxvkExtensionList&    insExtensions,
+            DxvkExtensionList&    devExtensions);
 
     void shutdown();
 

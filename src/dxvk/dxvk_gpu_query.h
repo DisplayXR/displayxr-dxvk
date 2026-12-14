@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <list>
@@ -16,6 +17,22 @@ namespace dxvk {
 
   class DxvkGpuQueryPool;
   class DxvkGpuQueryAllocator;
+
+  /**
+   * \brief Maximum number of views per query
+   *
+   * A query begun, or a timestamp written, inside a render pass
+   * instance with multiview enabled consumes N consecutive slots
+   * of the query pool starting at the given index, where N is the
+   * number of views in the view mask. Every query handle therefore
+   * owns this many consecutive slots so that a query begun in a
+   * stereo pass (view mask 0b11) never spills into the slots of a
+   * neighbouring handle. Bump this if render passes ever use more
+   * than two views; readback buffers are sized from it.
+   */
+  constexpr uint32_t DxvkGpuQueryMaxViews = 2u;
+
+  static_assert(DxvkGpuQueryMaxViews >= 1u && DxvkGpuQueryMaxViews <= 4u);
 
   /**
    * \brief Query status
@@ -100,10 +117,11 @@ namespace dxvk {
   /**
    * \brief Query handle
    * 
-   * Stores the query allocator, as well as
-   * the actual pool and query index. Since
-   * query pools have to be reset on the GPU,
-   * this also comes with a reset event.
+   * Stores the query allocator, as well as the actual pool
+   * and query index. Each handle owns \c DxvkGpuQueryMaxViews
+   * consecutive slots starting at that index; how many of them
+   * hold results depends on the view count of the render pass
+   * instance the query was begun or written in.
    */
   class DxvkGpuQuery {
     friend class DxvkGpuQueryAllocator;
@@ -133,6 +151,42 @@ namespace dxvk {
       return std::make_pair(m_pool, m_index);
     }
 
+    /**
+     * \brief Number of slots owned by this handle
+     *
+     * Consecutive query pool slots starting at the query
+     * index. All of them must be reset before reuse.
+     * \returns Owned slot count
+     */
+    uint32_t getSlotCount() const {
+      return m_slotCount;
+    }
+
+    /**
+     * \brief Number of slots holding valid results
+     *
+     * The view count of the multiview render pass instance
+     * the query was begun or written in, or 1 otherwise.
+     * \returns Number of consecutive slots to read back
+     */
+    uint32_t getViewCount() const {
+      return m_viewCount;
+    }
+
+    /**
+     * \brief Sets the number of slots holding results
+     *
+     * Must be called before the query is begun or the
+     * timestamp is written on the command list, and before
+     * the handle is attached to any virtual query. A view
+     * count exceeding the owned slot count is clamped and
+     * reported once.
+     * \param [in] viewCount View count of the enclosing render
+     *    pass instance, or 1 if not inside a multiview pass
+     */
+    void setViewCount(
+            uint32_t                viewCount);
+
   private:
 
     DxvkGpuQueryAllocator*  m_allocator = nullptr;
@@ -140,6 +194,8 @@ namespace dxvk {
 
     VkQueryPool             m_pool      = VK_NULL_HANDLE;
     uint32_t                m_index     = 0u;
+    uint32_t                m_slotCount = 1u;
+    uint32_t                m_viewCount = 1u;
 
     std::atomic<uint32_t>   m_refCount  = { 0u };
 
@@ -269,8 +325,13 @@ namespace dxvk {
   /**
    * \brief Query allocator
    * 
-   * Creates query pools and allocates
-   * queries for a single query type. 
+   * Creates query pools and allocates queries for a single
+   * query type. Pools are carved into fixed groups of
+   * \c DxvkGpuQueryMaxViews consecutive slots, one group
+   * per handle, so each Vulkan pool holds \c queryPoolSize
+   * handles and \c queryPoolSize * \c DxvkGpuQueryMaxViews
+   * slots. A new pool is created whenever the free list
+   * runs dry, so the pool size only sets the growth step.
    */
   class DxvkGpuQueryAllocator {
 
@@ -376,22 +437,29 @@ namespace dxvk {
      * query in case the query type is active.
      * \param [in] cmd Command list
      * \param [in] query Query to allocate
+     * \param [in] viewCount View count of the render pass
+     *    instance currently being recorded, or 1 if none
+     *    is active or it does not use multiview
      */
     void enableQuery(
       const Rc<DxvkCommandList>&  cmd,
-      const Rc<DxvkQuery>&        query);
+      const Rc<DxvkQuery>&        query,
+            uint32_t              viewCount);
     
     /**
      * \brief Disables a query
      * 
-     * This will also immediately end the
-     * query in case the query type is active.
+     * This will also immediately end the query in case the
+     * query type is active, and restart the remaining ones.
      * \param [in] cmd Command list
      * \param [in] query Query to allocate
+     * \param [in] viewCount View count of the render pass
+     *    instance currently being recorded, or 1
      */
     void disableQuery(
       const Rc<DxvkCommandList>&  cmd,
-      const Rc<DxvkQuery>&        query);
+      const Rc<DxvkQuery>&        query,
+            uint32_t              viewCount);
     
     /**
      * \brief Signals a time stamp query
@@ -399,10 +467,13 @@ namespace dxvk {
      * Timestamp queries are not scoped.
      * \param [in] cmd Command list
      * \param [in] query Query to allocate
+     * \param [in] viewCount View count of the render pass
+     *    instance currently being recorded, or 1
      */
     void writeTimestamp(
       const Rc<DxvkCommandList>&  cmd,
-      const Rc<DxvkQuery>&        query);
+      const Rc<DxvkQuery>&        query,
+            uint32_t              viewCount);
 
     /**
      * \brief Begins queries of a given type
@@ -411,10 +482,13 @@ namespace dxvk {
      * all enabled queries of this type.
      * \param [in] cmd Command list
      * \param [in] type Query type
+     * \param [in] viewCount View count of the render pass
+     *    instance the queries are begun in, or 1
      */
     void beginQueries(
       const Rc<DxvkCommandList>&  cmd,
-            VkQueryType           type);
+            VkQueryType           type,
+            uint32_t              viewCount);
     
     /**
      * \brief Ends queries of a given type
@@ -443,7 +517,8 @@ namespace dxvk {
     void restartQueries(
       const Rc<DxvkCommandList>&  cmd,
             VkQueryType           type,
-            uint32_t              index);
+            uint32_t              index,
+            uint32_t              viewCount);
 
     static uint32_t getQueryTypeBit(
             VkQueryType           type);

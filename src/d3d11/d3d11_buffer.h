@@ -170,6 +170,55 @@ namespace dxvk {
       return m_mapPtr;
     }
 
+    /**
+     * \brief Stereo option A: per-eye patched copies of a view uniform buffer
+     *
+     * Created on first use with the same properties as the buffer itself.
+     * Valid only while the last upload verified as a view buffer.
+     */
+    void EnsureStereoEyeBuffers();
+
+    Rc<DxvkBuffer> GetStereoEyeBuffer(uint32_t eye) const {
+      return m_stereoEye[eye];
+    }
+
+    DxvkBufferSlice GetStereoEyeSlice(uint32_t eye, VkDeviceSize offset, VkDeviceSize length) const {
+      VkDeviceSize size = m_desc.ByteWidth;
+      offset = std::min(offset, size);
+      return DxvkBufferSlice(m_stereoEye[eye], offset, std::min(length, size - offset));
+    }
+
+    bool HasStereoEyeCopies() const {
+      return m_stereoEyeValid;
+    }
+
+    void SetStereoEyeCopiesValid(bool valid, bool shear = true) {
+      m_stereoEyeValid = valid;
+      m_stereoEyeShear = valid && shear;
+    }
+
+    /// The eye copies shear clip space (the generic vertex shift must stay off)
+    bool StereoEyeCopiesShear() const {
+      return m_stereoEyeShear;
+    }
+
+    /**
+     * \brief Stereo: right-eye copy of a buffer that a compute pass fills per eye
+     *
+     * A list builder (light tiles, culling) that reads per-eye textures writes
+     * a different result for each eye. The buffer itself holds the left eye's
+     * result, the twin the right eye's. Created on first use, same properties.
+     */
+    Rc<DxvkBuffer> EnsureStereoTwin(bool* created);
+
+    Rc<DxvkBuffer> GetStereoTwin() const {
+      return m_stereoTwin;
+    }
+
+    static bool StereoTwinsExist() {
+      return s_stereoTwinsExist.load(std::memory_order_relaxed);
+    }
+
     D3D10Buffer* GetD3D10Iface() {
       return &m_d3d10;
     }
@@ -233,6 +282,12 @@ namespace dxvk {
     uint64_t                      m_seq = 0ull;
 
     void*                         m_mapPtr = nullptr;
+
+    std::array<Rc<DxvkBuffer>, 2> m_stereoEye = { };
+    bool                          m_stereoEyeValid = false;
+    bool                          m_stereoEyeShear = false;
+    Rc<DxvkBuffer>                m_stereoTwin;
+    static inline std::atomic<bool> s_stereoTwinsExist = { false };
 
     D3D11DXGIResource             m_resource;
     D3D10Buffer                   m_d3d10;

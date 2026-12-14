@@ -176,8 +176,28 @@ namespace dxvk {
       m_info.Image.NumLevels = viewInfo.mipCount;
       m_info.Image.NumLayers = viewInfo.layerCount;
 
-      // Create the underlying image view object
+      // Create the underlying image view object. On a stereo-tagged
+      // texture this stays a single-layer (layer 0) view: the shader
+      // declares a Texture2D. Draws and dispatches classified as
+      // screen-space substitute the per-eye layer views created below,
+      // anything else (geometry passes) reads the left eye.
       m_imageView = texture->GetImage()->createView(viewInfo);
+
+      if (texture->IsStereo() && viewInfo.layerIndex == 0u && viewInfo.layerCount == 1u) {
+        for (uint32_t i = 0; i < m_layerViews.size(); i++) {
+          DxvkImageViewKey layerInfo = viewInfo;
+          layerInfo.layerIndex = i;
+
+          m_layerViews[i] = texture->GetImage()->createView(layerInfo);
+        }
+      } else if (texture->IsStereoArray()) {
+        // Per-eye array: the right eye's slices follow the application's
+        DxvkImageViewKey rightInfo = viewInfo;
+        rightInfo.layerIndex += texture->Desc()->ArraySize;
+
+        m_layerViews[0] = m_imageView;
+        m_layerViews[1] = texture->GetImage()->createView(rightInfo);
+      }
     }
   }
   
@@ -190,6 +210,7 @@ namespace dxvk {
 
     m_imageView = nullptr;
     m_bufferView = nullptr;
+    m_layerViews = { };
   }
   
   

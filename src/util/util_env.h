@@ -32,7 +32,18 @@ namespace dxvk::env {
    * \returns Value of the variable
    */
   std::string getEnvVar(const char* name);
-  
+
+  /**
+   * \brief Reads an on/off environment switch
+   *
+   * One rule for every switch: unset or empty keeps
+   * \c fallback, \c "0" is off, any other value is on.
+   * \param [in] name Name of the variable
+   * \param [in] fallback Value when the variable is unset
+   * \returns Value of the switch
+   */
+  bool getEnvSwitch(const char* name, bool fallback);
+
   /**
    * \brief Checks whether a file name has a given extension
    *

@@ -22,6 +22,21 @@ namespace dxvk {
 
 
   /**
+   * \brief Stereo presentation mode
+   *
+   * How the two eye layers of a stereo back
+   * buffer are composed onto the swap chain.
+   */
+  enum class DxvkSwapchainStereoMode : uint32_t {
+    None        = 0,  ///< Mono: present the given view as-is
+    SideBySide  = 1,  ///< Left eye in the left half, right eye in the right half
+    Left        = 2,  ///< Left eye only, full size
+    Right       = 3,  ///< Right eye only, full size
+    Anaglyph    = 4,  ///< Red from the left eye, green and blue from the right eye
+  };
+
+
+  /**
    * \brief Swap chain blitter pipeline key
    *
    * Used to look up specific pipelines.
@@ -49,6 +64,10 @@ namespace dxvk {
     VkBool32 compositeHud = VK_FALSE;
     /// Bit indicating whether the software cursor needs to be composited
     VkBool32 compositeCursor = VK_FALSE;
+    /// Color components written by the blit. Only ever narrowed
+    /// for the anaglyph stereo mode, which draws one eye per mask.
+    VkColorComponentFlags colorMask = VK_COLOR_COMPONENT_R_BIT
+      | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
     size_t hash() const {
       DxvkHashState hash;
@@ -61,6 +80,7 @@ namespace dxvk {
       hash.add(uint32_t(needsGamma));
       hash.add(uint32_t(compositeHud));
       hash.add(uint32_t(compositeCursor));
+      hash.add(uint32_t(colorMask));
       return hash;
     }
 
@@ -73,7 +93,8 @@ namespace dxvk {
           && needsBlit == other.needsBlit
           && needsGamma == other.needsGamma
           && compositeHud == other.compositeHud
-          && compositeCursor == other.compositeCursor;
+          && compositeCursor == other.compositeCursor
+          && colorMask == other.colorMask;
     }
   };
 
@@ -137,6 +158,56 @@ namespace dxvk {
             VkRect2D            dstRect,
       const Rc<DxvkImageView>&  srcView,
             VkRect2D            srcRect);
+
+    /**
+     * \brief Begins recording stereo presentation commands
+     *
+     * Same as \ref present, but composes the two eye views of a
+     * stereo back buffer onto the swap chain image according to
+     * the given mode. The swap chain image is cleared once and
+     * the HUD and cursor are composited once, after both eyes.
+     * \param [in] ctx Context objects
+     * \param [in] clearColor Background color
+     * \param [in] dstView Swap chain image view
+     * \param [in] dstRect Destination rectangle
+     * \param [in] srcViewL Left eye view (layer 0)
+     * \param [in] srcViewR Right eye view (layer 1)
+     * \param [in] srcRect Source rectangle to present, per eye
+     * \param [in] mode Stereo composition mode
+     */
+    void presentStereo(
+      const Rc<DxvkCommandList>&ctx,
+            VkClearColorValue   clearColor,
+      const Rc<DxvkImageView>&  dstView,
+            VkRect2D            dstRect,
+      const Rc<DxvkImageView>&  srcViewL,
+      const Rc<DxvkImageView>&  srcViewR,
+            VkRect2D            srcRect,
+            DxvkSwapchainStereoMode mode);
+
+    /**
+     * \brief Blits one image layer into another image layer
+     *
+     * Stereo fork (M2): the OpenXR hand-off for back buffers the
+     * runtime image cannot take by a raw copy (R10G10B10A2_UNORM into
+     * an 8-bit sRGB image, or across channel orders). One full-screen
+     * draw with the present shaders: no clear, HUD or cursor; the
+     * gamma ramp applies as on the present path. Both images are taken
+     * to hold SDR content in VK_COLOR_SPACE_SRGB_NONLINEAR_KHR whatever
+     * their \c colorSpace says (an imported runtime image has none), so
+     * a non-sRGB source is decoded with the piecewise sRGB EOTF
+     * (\c srgb_to_linear, dxvk_color_space.glsl) and an sRGB destination
+     * is written linear and encoded by the attachment; equal encodings
+     * on both sides collapse to a pass-through. The destination is left
+     * in its image's default layout.
+     * \param [in] ctx Command list (DxvkContext::beginExternalRendering)
+     * \param [in] dstView Destination layer, a colour attachment view
+     * \param [in] srcView Source layer, a sampled view; scaled if the sizes differ
+     */
+    void blitLayer(
+      const Rc<DxvkCommandList>&ctx,
+      const Rc<DxvkImageView>&  dstView,
+      const Rc<DxvkImageView>&  srcView);
 
     /**
      * \brief Sets gamma ramp
@@ -241,13 +312,32 @@ namespace dxvk {
     std::unordered_map<DxvkCursorPipelineKey,
       VkPipeline, DxvkHash, DxvkEq> m_cursorPipelines;
 
+    void presentViews(
+      const Rc<DxvkCommandList>&        ctx,
+            VkClearColorValue           clearColor,
+      const Rc<DxvkImageView>&          dstView,
+            VkRect2D                    dstRect,
+      const Rc<DxvkImageView>&          srcViewL,
+      const Rc<DxvkImageView>&          srcViewR,
+            VkRect2D                    srcRect,
+            DxvkSwapchainStereoMode     mode);
+
     void performDraw(
       const Rc<DxvkCommandList>&        ctx,
       const Rc<DxvkImageView>&          dstView,
             VkRect2D                    dstRect,
       const Rc<DxvkImageView>&          srcView,
             VkRect2D                    srcRect,
-            VkBool32                    composite);
+            VkBool32                    composite,
+            VkColorComponentFlags       colorMask);
+
+    void performDrawWithKey(
+      const Rc<DxvkCommandList>&        ctx,
+      const Rc<DxvkImageView>&          dstView,
+            VkRect2D                    dstRect,
+      const Rc<DxvkImageView>&          srcView,
+            VkRect2D                    srcRect,
+      const DxvkSwapchainPipelineKey&   key);
 
     void renderHudImage(
       const Rc<DxvkCommandList>&        ctx,

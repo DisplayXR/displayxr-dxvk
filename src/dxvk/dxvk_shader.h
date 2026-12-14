@@ -63,6 +63,15 @@ namespace dxvk {
     SemanticIo                  = 12u,
     /// Whether to explicitly use BDA for fully-bound constant buffers.
     LowerInBoundsCbvToBda       = 13u,
+    /// Whether to apply a per-view clip-space shift to the position
+    /// output of the last pre-rasterization stage. Used for stereo
+    /// rendering with multiview; see D3D11StereoPushData.
+    StereoShift                 = 14u,
+    /// Together with StereoShift: also route the primitive to the array
+    /// layer given by bit 1 of the stage's stereo push dword, so both eyes
+    /// of a replayed draw render into one two-layer pass (layered replay,
+    /// d3d11.stereoReplayLayered). Added to any layer the shader writes.
+    StereoLayer                 = 15u,
   };
 
   using DxvkShaderCompileFlags = Flags<DxvkShaderCompileFlag>;

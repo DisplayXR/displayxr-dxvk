@@ -38,7 +38,39 @@ namespace dxvk {
           VkRect2D            dstRect,
     const Rc<DxvkImageView>&  srcView,
           VkRect2D            srcRect) {
+    presentViews(ctx, clearColor, dstView, dstRect,
+      srcView, nullptr, srcRect, DxvkSwapchainStereoMode::None);
+  }
+
+
+  void DxvkSwapchainBlitter::presentStereo(
+    const Rc<DxvkCommandList>&ctx,
+          VkClearColorValue   clearColor,
+    const Rc<DxvkImageView>&  dstView,
+          VkRect2D            dstRect,
+    const Rc<DxvkImageView>&  srcViewL,
+    const Rc<DxvkImageView>&  srcViewR,
+          VkRect2D            srcRect,
+          DxvkSwapchainStereoMode mode) {
+    presentViews(ctx, clearColor, dstView, dstRect,
+      srcViewL, srcViewR, srcRect, mode);
+  }
+
+
+  void DxvkSwapchainBlitter::presentViews(
+    const Rc<DxvkCommandList>&ctx,
+          VkClearColorValue   clearColor,
+    const Rc<DxvkImageView>&  dstView,
+          VkRect2D            dstRect,
+    const Rc<DxvkImageView>&  srcViewL,
+    const Rc<DxvkImageView>&  srcViewR,
+          VkRect2D            srcRect,
+          DxvkSwapchainStereoMode mode) {
     std::unique_lock lock(m_mutex);
+
+    // Without a right eye view, there is nothing to compose
+    if (srcViewR == nullptr)
+      mode = DxvkSwapchainStereoMode::None;
 
     // Update HUD, if we have one
     if (m_hud)
@@ -55,8 +87,8 @@ namespace dxvk {
     if (!srcRect.extent.width || !srcRect.extent.height) {
       srcRect.offset = { 0, 0 };
       srcRect.extent = {
-        srcView->image()->info().extent.width,
-        srcView->image()->info().extent.height };
+        srcViewL->image()->info().extent.width,
+        srcViewL->image()->info().extent.height };
     }
 
     if (m_gammaBuffer)
@@ -113,8 +145,50 @@ namespace dxvk {
 
     ctx->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderInfo);
 
-    performDraw(ctx, dstView, dstRect,
-      srcView, srcRect, composite);
+    constexpr VkColorComponentFlags allComponents = VK_COLOR_COMPONENT_R_BIT
+      | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    switch (mode) {
+      case DxvkSwapchainStereoMode::None:
+      case DxvkSwapchainStereoMode::Left: {
+        performDraw(ctx, dstView, dstRect,
+          srcViewL, srcRect, composite, allComponents);
+      } break;
+
+      case DxvkSwapchainStereoMode::Right: {
+        performDraw(ctx, dstView, dstRect,
+          srcViewR, srcRect, composite, allComponents);
+      } break;
+
+      case DxvkSwapchainStereoMode::SideBySide: {
+        // Left eye in the left half, right eye in the right half. Both
+        // halves map the full source rectangle, so the blit shader does
+        // the horizontal squeeze. The halves tile dstRect exactly, so
+        // the clear logic above is unchanged.
+        VkRect2D dstRectL = dstRect;
+        dstRectL.extent.width = dstRect.extent.width / 2u;
+
+        VkRect2D dstRectR = dstRect;
+        dstRectR.offset.x += int32_t(dstRectL.extent.width);
+        dstRectR.extent.width = dstRect.extent.width - dstRectL.extent.width;
+
+        performDraw(ctx, dstView, dstRectL,
+          srcViewL, srcRect, composite, allComponents);
+        performDraw(ctx, dstView, dstRectR,
+          srcViewR, srcRect, composite, allComponents);
+      } break;
+
+      case DxvkSwapchainStereoMode::Anaglyph: {
+        // Red from the left eye, green and blue from the right eye,
+        // through the color write mask. Debug aid only; the two draws
+        // write disjoint components so dstRect ends up fully written.
+        performDraw(ctx, dstView, dstRect,
+          srcViewL, srcRect, composite, VK_COLOR_COMPONENT_R_BIT);
+        performDraw(ctx, dstView, dstRect,
+          srcViewR, srcRect, composite, VK_COLOR_COMPONENT_G_BIT
+            | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+      } break;
+    }
 
     if (!composite) {
       if (m_hud)
@@ -126,6 +200,99 @@ namespace dxvk {
 
     ctx->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
 
+    barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.oldLayout = renderLayout;
+    barrier.newLayout = dstView->image()->info().layout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = dstView->image()->handle();
+    barrier.subresourceRange = dstView->imageSubresources();
+
+    depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depInfo.imageMemoryBarrierCount = 1;
+    depInfo.pImageMemoryBarriers = &barrier;
+
+    ctx->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
+  }
+
+
+  void DxvkSwapchainBlitter::blitLayer(
+    const Rc<DxvkCommandList>&ctx,
+    const Rc<DxvkImageView>&  dstView,
+    const Rc<DxvkImageView>&  srcView) {
+    std::unique_lock lock(m_mutex);
+
+    if (m_gammaBuffer)
+      uploadGammaImage(ctx);
+
+    VkExtent3D dstExtent = dstView->mipLevelExtent(0u);
+    VkExtent3D srcExtent = srcView->mipLevelExtent(0u);
+
+    VkRect2D dstRect = { { 0, 0 }, { dstExtent.width, dstExtent.height } };
+    VkRect2D srcRect = { { 0, 0 }, { srcExtent.width, srcExtent.height } };
+
+    // The whole layer gets overwritten, so the old contents are discarded
+    VkImageLayout renderLayout = dstView->getLayout();
+
+    VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    barrier.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = renderLayout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = dstView->image()->handle();
+    barrier.subresourceRange = dstView->imageSubresources();
+
+    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depInfo.imageMemoryBarrierCount = 1;
+    depInfo.pImageMemoryBarriers = &barrier;
+
+    ctx->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
+
+    VkRenderingAttachmentInfo attachmentInfo = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    attachmentInfo.imageView = dstView->handle();
+    attachmentInfo.imageLayout = renderLayout;
+    attachmentInfo.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    VkRenderingInfo renderInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+    renderInfo.renderArea.offset = { 0u, 0u };
+    renderInfo.renderArea.extent = dstRect.extent;
+    renderInfo.layerCount = 1u;
+    renderInfo.colorAttachmentCount = 1;
+    renderInfo.pColorAttachments = &attachmentInfo;
+
+    ctx->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderInfo);
+
+    // Both sides SDR sRGB_NONLINEAR, keyed on the view formats rather
+    // than the images' colorSpace. For the usual single-sampled case
+    // createBlitPipeline collapses equal spaces to PASS_THROUGH and the
+    // shader's output stage applies srgb_to_linear() iff the source
+    // view is non-sRGB and the destination view is sRGB (or the inverse
+    // encode the other way round); multisampled sources take the full
+    // decode-resolve-encode path instead.
+    DxvkSwapchainPipelineKey key;
+    key.srcSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    key.srcSamples = srcView->image()->info().sampleCount;
+    key.srcIsSrgb = srcView->formatInfo()->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+    key.dstSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    key.dstFormat = dstView->info().format;
+    key.needsGamma = m_gammaView != nullptr;
+    key.needsBlit = dstRect.extent != srcRect.extent;
+    key.compositeHud = VK_FALSE;
+    key.compositeCursor = VK_FALSE;
+
+    performDrawWithKey(ctx, dstView, dstRect, srcView, srcRect, key);
+
+    ctx->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
+
+    // Back to the layout the runtime image is tracked in, the same
+    // one the copy path leaves it in
     barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
     barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -249,10 +416,31 @@ namespace dxvk {
           VkRect2D            dstRect,
     const Rc<DxvkImageView>&  srcView,
           VkRect2D            srcRect,
-          VkBool32            composite) {
-    VkColorSpaceKHR dstColorSpace = dstView->image()->info().colorSpace;
-    VkColorSpaceKHR srcColorSpace = srcView->image()->info().colorSpace;
+          VkBool32            composite,
+          VkColorComponentFlags colorMask) {
+    DxvkSwapchainPipelineKey key;
+    key.srcSpace = srcView->image()->info().colorSpace;
+    key.srcSamples = srcView->image()->info().sampleCount;
+    key.srcIsSrgb = srcView->formatInfo()->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+    key.dstSpace = dstView->image()->info().colorSpace;
+    key.dstFormat = dstView->info().format;
+    key.needsGamma = m_gammaView != nullptr;
+    key.needsBlit = dstRect.extent != srcRect.extent;
+    key.compositeHud = composite && m_hudSrv;
+    key.compositeCursor = composite && m_cursorView;
+    key.colorMask = colorMask;
 
+    performDrawWithKey(ctx, dstView, dstRect, srcView, srcRect, key);
+  }
+
+
+  void DxvkSwapchainBlitter::performDrawWithKey(
+    const Rc<DxvkCommandList>&        ctx,
+    const Rc<DxvkImageView>&          dstView,
+          VkRect2D                    dstRect,
+    const Rc<DxvkImageView>&          srcView,
+          VkRect2D                    srcRect,
+    const DxvkSwapchainPipelineKey&   key) {
     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture))) {
       ctx->cmdBeginDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer,
         vk::makeLabel(0xdcc0f0, "Swapchain blit"));
@@ -290,17 +478,6 @@ namespace dxvk {
     scissor.extent.height = uint32_t(coordB.y - coordA.y);
 
     ctx->cmdSetScissor(1, &scissor);
-
-    DxvkSwapchainPipelineKey key;
-    key.srcSpace = srcColorSpace;
-    key.srcSamples = srcView->image()->info().sampleCount;
-    key.srcIsSrgb = srcView->formatInfo()->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
-    key.dstSpace = dstColorSpace;
-    key.dstFormat = dstView->info().format;
-    key.needsGamma = m_gammaView != nullptr;
-    key.needsBlit = dstRect.extent != srcRect.extent;
-    key.compositeHud = composite && m_hudSrv;
-    key.compositeCursor = composite && m_cursorView;
 
     VkPipeline pipeline = getBlitPipeline(key);
 
@@ -753,8 +930,13 @@ namespace dxvk {
     specInfo.dataSize = sizeof(specConstants);
     specInfo.pData = &specConstants;
 
+    // Blending stays off; only the write mask may be narrowed
+    VkPipelineColorBlendAttachmentState cbAttachment = { };
+    cbAttachment.colorWriteMask = key.colorMask;
+
     util::DxvkBuiltInGraphicsState state = { };
     state.vs = util::DxvkBuiltInShaderStage(dxvk_present_vert, nullptr);
+    state.cbAttachment = &cbAttachment;
 
     if (key.srcSamples == VK_SAMPLE_COUNT_1_BIT) {
       state.fs = key.needsBlit

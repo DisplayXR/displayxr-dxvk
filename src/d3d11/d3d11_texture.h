@@ -51,6 +51,10 @@ namespace dxvk {
     UINT             CPUAccessFlags;
     UINT             MiscFlags;
     D3D11_TEXTURE_LAYOUT TextureLayout;
+    /// Native Windows: the shared handle comes from the system D3D11
+    /// runtime (another process), not from DXVK or Wine, so it imports
+    /// as VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT.
+    bool             NativeD3D11Handle = false;
   };
 
 
@@ -157,6 +161,31 @@ namespace dxvk {
      */
     DXGI_USAGE GetDxgiUsage() const {
       return m_dxgiUsage;
+    }
+
+    /**
+     * \brief Checks whether the texture is stereo-tagged
+     *
+     * Stereo-tagged textures back a mono D3D11 resource with a
+     * two-layer Vulkan image, one layer per eye. The texture
+     * description keeps the application's view of the resource
+     * (ArraySize = 1), and D3D11 subresource indices always map
+     * to the left eye (layer 0).
+     * \returns \c true if the image has one layer per eye
+     */
+    bool IsStereo() const {
+      return m_stereo;
+    }
+
+    /**
+     * rief Checks whether the texture is a per-eye array
+     *
+     * A compute-written, screen-shaped Texture2D array whose image holds
+     * the application's slices for the left eye followed by the same
+     * number of slices for the right eye.
+     */
+    bool IsStereoArray() const {
+      return m_stereoArray;
     }
 
     /**
@@ -588,6 +617,9 @@ namespace dxvk {
 
     void*                         m_mapPtr = nullptr;
 
+    bool                          m_stereo = false;
+    bool                          m_stereoArray = false;
+
     void CreateMappedBuffer(
             UINT                  Subresource);
     
@@ -597,6 +629,12 @@ namespace dxvk {
     BOOL CheckImageSupport(
       const DxvkImageCreateInfo*  pImageInfo,
             VkImageTiling         Tiling) const;
+
+    bool DetermineStereo(
+      const D3D11_COMMON_TEXTURE_DESC* pDesc,
+            D3D11_RESOURCE_DIMENSION    Dimension,
+            DXGI_USAGE                  DxgiUsage,
+            VkImage                     vkImage) const;
     
     BOOL CheckFormatFeatureSupport(
             VkFormat              Format,
@@ -621,6 +659,23 @@ namespace dxvk {
     static VkImageLayout OptimizeLayout(
             VkImageUsageFlags         Usage);
   };
+
+
+  /**
+   * \brief Number of layers a default view should cover
+   *
+   * Render target and depth-stencil views on a stereo-tagged
+   * texture must cover both eye layers so that multiview
+   * rendering reaches the right eye. Views on anything else
+   * cover a single layer. Per-eye (L/R) views would be built
+   * from the same key with \c layerIndex 0 or 1 and a layer
+   * count of 1.
+   * \param [in] pTexture Texture, may be \c nullptr
+   * \returns \c 2 for stereo-tagged textures, \c 1 otherwise
+   */
+  inline uint32_t GetStereoLayerCount(const D3D11CommonTexture* pTexture) {
+    return pTexture && pTexture->IsStereo() ? 2u : 1u;
+  }
 
 
   /**

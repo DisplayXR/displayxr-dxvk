@@ -520,4 +520,25 @@ namespace dxvk {
       : nullptr;
   }
 
+
+  Rc<DxvkBuffer> D3D11Buffer::EnsureStereoTwin(bool* created) {
+    *created = false;
+
+    if (m_stereoTwin == nullptr && m_buffer != nullptr) {
+      m_stereoTwin = m_parent->GetDXVKDevice()->createBuffer(m_buffer->info(), m_buffer->memFlags());
+      s_stereoTwinsExist.store(true);
+      *created = true;
+    }
+
+    return m_stereoTwin;
+  }
+
+
+  void D3D11Buffer::EnsureStereoEyeBuffers() {
+    for (uint32_t i = 0; i < 2; i++) {
+      if (m_stereoEye[i] == nullptr)
+        m_stereoEye[i] = m_parent->GetDXVKDevice()->createBuffer(m_buffer->info(), m_buffer->memFlags());
+    }
+  }
+
 }

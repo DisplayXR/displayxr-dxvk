@@ -88,6 +88,10 @@ namespace dxvk {
     if (keyedMutex)
       return keyedMutex->AcquireSync(Key, dwMilliseconds);
 
+    // Native Windows import: pass-through (see QueryNativeSharedTextureDesc)
+    if (texture->Desc()->NativeD3D11Handle)
+      return S_OK;
+
     /* try legacy Proton shared resource implementation */
 
     if (!m_device->GetDXVKDevice()->features().khrWin32KeyedMutex

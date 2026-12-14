@@ -63,7 +63,7 @@ namespace dxvk {
   }
 
 
-  DxvkRtInfo DxvkFramebufferInfo::getRtInfo() const {
+  DxvkRtInfo DxvkFramebufferInfo::getRtInfo(uint32_t viewMask) const {
     VkFormat depthStencilFormat = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags depthStencilReadOnlyAspects = 0;
 
@@ -80,7 +80,7 @@ namespace dxvk {
     }
 
     return DxvkRtInfo(MaxNumRenderTargets, colorFormats.data(),
-      depthStencilFormat, depthStencilReadOnlyAspects);
+      depthStencilFormat, depthStencilReadOnlyAspects, viewMask);
   }
 
 

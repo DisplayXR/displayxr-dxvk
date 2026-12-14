@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <utility>
 
 #include "dxvk_cmdlist.h"
@@ -8,6 +9,26 @@ namespace dxvk {
 
   void DxvkGpuQuery::free() {
     m_allocator->freeQuery(this);
+  }
+
+
+  void DxvkGpuQuery::setViewCount(uint32_t viewCount) {
+    // A render pass with more views than a handle owns slots would
+    // make vkCmdBeginQuery / vkCmdWriteTimestamp write past the handle
+    // into its neighbour. Cannot happen with the stereo view mask and
+    // DxvkGpuQueryMaxViews = 2; report once and clamp if it ever does.
+    if (unlikely(viewCount > m_slotCount)) {
+      static bool s_warned = false;
+
+      if (!std::exchange(s_warned, true)) {
+        Logger::err(str::format("DXVK: Render pass view count ", viewCount,
+          " exceeds query slot count ", m_slotCount, ", query results will be truncated"));
+      }
+
+      viewCount = m_slotCount;
+    }
+
+    m_viewCount = std::max<uint32_t>(viewCount, 1u);
   }
 
 
@@ -88,14 +109,21 @@ namespace dxvk {
     const Rc<DxvkGpuQuery>&           query) {
     auto vk = m_device->vkd();
 
-    DxvkQueryData tmpData = { };
+    // Inside a multiview render pass the query wrote one result per
+    // view into consecutive slots; read all of them. The view count is
+    // published under the virtual query's lock before the handle is
+    // attached, so it is stable here.
+    std::array<DxvkQueryData, DxvkGpuQueryMaxViews> tmpData = { };
 
-    // Try to copy query data to temporary structure
     std::pair<VkQueryPool, uint32_t> handle = query->getQuery();
+    uint32_t viewCount = query->getViewCount();
 
+    // Without the WAIT and PARTIAL bits, Vulkan returns VK_NOT_READY if
+    // any of the requested queries is unavailable, so the result is only
+    // consumed once every slot of the query is available.
     VkResult result = vk->vkGetQueryPoolResults(
-      vk->device(), handle.first, handle.second, 1,
-      sizeof(DxvkQueryData), &tmpData,
+      vk->device(), handle.first, handle.second, viewCount,
+      sizeof(DxvkQueryData) * viewCount, tmpData.data(),
       sizeof(DxvkQueryData), VK_QUERY_RESULT_64_BIT);
 
     if (result == VK_NOT_READY)
@@ -103,33 +131,40 @@ namespace dxvk {
     else if (result != VK_SUCCESS)
       return DxvkGpuQueryStatus::Failed;
 
-    // Add numbers to the destination structure
+    // Add numbers to the destination structure. Counters are summed
+    // over all views, a timestamp is the same instant for every view
+    // so the first slot is sufficient.
     switch (m_type) {
       case VK_QUERY_TYPE_OCCLUSION:
-        m_queryData.occlusion.samplesPassed += tmpData.occlusion.samplesPassed;
+        for (uint32_t i = 0; i < viewCount; i++)
+          m_queryData.occlusion.samplesPassed += tmpData[i].occlusion.samplesPassed;
         break;
 
       case VK_QUERY_TYPE_TIMESTAMP:
-        m_queryData.timestamp.time = tmpData.timestamp.time;
+        m_queryData.timestamp.time = tmpData[0].timestamp.time;
         break;
 
       case VK_QUERY_TYPE_PIPELINE_STATISTICS:
-        m_queryData.statistic.iaVertices       += tmpData.statistic.iaVertices;
-        m_queryData.statistic.iaPrimitives     += tmpData.statistic.iaPrimitives;
-        m_queryData.statistic.vsInvocations    += tmpData.statistic.vsInvocations;
-        m_queryData.statistic.gsInvocations    += tmpData.statistic.gsInvocations;
-        m_queryData.statistic.gsPrimitives     += tmpData.statistic.gsPrimitives;
-        m_queryData.statistic.clipInvocations  += tmpData.statistic.clipInvocations;
-        m_queryData.statistic.clipPrimitives   += tmpData.statistic.clipPrimitives;
-        m_queryData.statistic.fsInvocations    += tmpData.statistic.fsInvocations;
-        m_queryData.statistic.tcsPatches       += tmpData.statistic.tcsPatches;
-        m_queryData.statistic.tesInvocations   += tmpData.statistic.tesInvocations;
-        m_queryData.statistic.csInvocations    += tmpData.statistic.csInvocations;
+        for (uint32_t i = 0; i < viewCount; i++) {
+          m_queryData.statistic.iaVertices       += tmpData[i].statistic.iaVertices;
+          m_queryData.statistic.iaPrimitives     += tmpData[i].statistic.iaPrimitives;
+          m_queryData.statistic.vsInvocations    += tmpData[i].statistic.vsInvocations;
+          m_queryData.statistic.gsInvocations    += tmpData[i].statistic.gsInvocations;
+          m_queryData.statistic.gsPrimitives     += tmpData[i].statistic.gsPrimitives;
+          m_queryData.statistic.clipInvocations  += tmpData[i].statistic.clipInvocations;
+          m_queryData.statistic.clipPrimitives   += tmpData[i].statistic.clipPrimitives;
+          m_queryData.statistic.fsInvocations    += tmpData[i].statistic.fsInvocations;
+          m_queryData.statistic.tcsPatches       += tmpData[i].statistic.tcsPatches;
+          m_queryData.statistic.tesInvocations   += tmpData[i].statistic.tesInvocations;
+          m_queryData.statistic.csInvocations    += tmpData[i].statistic.csInvocations;
+        }
         break;
       
       case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-        m_queryData.xfbStream.primitivesWritten += tmpData.xfbStream.primitivesWritten;
-        m_queryData.xfbStream.primitivesNeeded  += tmpData.xfbStream.primitivesNeeded;
+        for (uint32_t i = 0; i < viewCount; i++) {
+          m_queryData.xfbStream.primitivesWritten += tmpData[i].xfbStream.primitivesWritten;
+          m_queryData.xfbStream.primitivesNeeded  += tmpData[i].xfbStream.primitivesNeeded;
+        }
         break;
       
       default:
@@ -211,9 +246,11 @@ namespace dxvk {
   void DxvkGpuQueryAllocator::createQueryPool() {
     auto vk = m_device->vkd();
 
+    // Each handle owns DxvkGpuQueryMaxViews consecutive slots, so the
+    // Vulkan pool is that much larger than the number of handles.
     VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
     info.queryType  = m_queryType;
-    info.queryCount = m_queryPoolSize;
+    info.queryCount = m_queryPoolSize * DxvkGpuQueryMaxViews;
 
     if (m_queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
       info.pipelineStatistics
@@ -233,7 +270,7 @@ namespace dxvk {
     VkQueryPool queryPool = VK_NULL_HANDLE;
 
     if (vk->vkCreateQueryPool(vk->device(), &info, nullptr, &queryPool)) {
-      Logger::err(str::format("DXVK: Failed to create query pool (", m_queryType, "; ", m_queryPoolSize, ")"));
+      Logger::err(str::format("DXVK: Failed to create query pool (", m_queryType, "; ", info.queryCount, ")"));
       return;
     }
 
@@ -245,7 +282,9 @@ namespace dxvk {
       auto& query = pool.queries[i];
       query.m_allocator = this;
       query.m_pool = queryPool;
-      query.m_index = i;
+      query.m_index = i * DxvkGpuQueryMaxViews;
+      query.m_slotCount = DxvkGpuQueryMaxViews;
+      query.m_viewCount = 1u;
 
       if (i + 1u < m_queryPoolSize)
         query.m_next = &pool.queries[i + 1u];
@@ -257,6 +296,8 @@ namespace dxvk {
 
 
 
+  // Sizes are query handles per pool; every handle owns
+  // DxvkGpuQueryMaxViews slots, so the Vulkan pools are larger.
   DxvkGpuQueryPool::DxvkGpuQueryPool(DxvkDevice* device)
   : m_occlusion(device, VK_QUERY_TYPE_OCCLUSION,                     16384),
     m_statistic(device, VK_QUERY_TYPE_PIPELINE_STATISTICS,           1024),
@@ -303,7 +344,8 @@ namespace dxvk {
 
   void DxvkGpuQueryManager::enableQuery(
     const Rc<DxvkCommandList>&  cmd,
-    const Rc<DxvkQuery>&        query) {
+    const Rc<DxvkQuery>&        query,
+          uint32_t              viewCount) {
     query->begin();
 
     uint32_t index = getQueryTypeIndex(query->type(), query->index());
@@ -311,13 +353,14 @@ namespace dxvk {
     m_activeQueries[index].queries.push_back(query);
 
     if (m_activeTypes & getQueryTypeBit(query->type()))
-      restartQueries(cmd, query->type(), query->index());
+      restartQueries(cmd, query->type(), query->index(), viewCount);
   }
 
   
   void DxvkGpuQueryManager::disableQuery(
     const Rc<DxvkCommandList>&  cmd,
-    const Rc<DxvkQuery>&        query) {
+    const Rc<DxvkQuery>&        query,
+          uint32_t              viewCount) {
     uint32_t index = getQueryTypeIndex(query->type(), query->index());
 
     for (auto& q : m_activeQueries[index].queries) {
@@ -329,7 +372,7 @@ namespace dxvk {
     }
 
     if (m_activeTypes & getQueryTypeBit(query->type()))
-      restartQueries(cmd, query->type(), query->index());
+      restartQueries(cmd, query->type(), query->index(), viewCount);
 
     query->end();
   }
@@ -337,8 +380,14 @@ namespace dxvk {
 
   void DxvkGpuQueryManager::writeTimestamp(
     const Rc<DxvkCommandList>&  cmd,
-    const Rc<DxvkQuery>&        query) {
+    const Rc<DxvkQuery>&        query,
+          uint32_t              viewCount) {
     Rc<DxvkGpuQuery> q = m_pool->allocQuery(query->type());
+
+    // Inside a multiview render pass the timestamp is written to
+    // viewCount consecutive slots. Publish that before the handle
+    // becomes visible to the virtual query.
+    q->setViewCount(viewCount);
 
     query->begin();
     query->addGpuQuery(q);
@@ -346,7 +395,7 @@ namespace dxvk {
 
     std::pair<VkQueryPool, uint32_t> handle = q->getQuery();
 
-    cmd->resetQuery(handle.first, handle.second);
+    cmd->resetQuery(handle.first, handle.second, q->getSlotCount());
 
     cmd->cmdWriteTimestamp(DxvkCmdBuffer::ExecBuffer,
       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -358,14 +407,15 @@ namespace dxvk {
 
   void DxvkGpuQueryManager::beginQueries(
     const Rc<DxvkCommandList>&  cmd,
-          VkQueryType           type) {
+          VkQueryType           type,
+          uint32_t              viewCount) {
     m_activeTypes |= getQueryTypeBit(type);
 
     if (likely(type != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)) {
-      restartQueries(cmd, type, 0);
+      restartQueries(cmd, type, 0, viewCount);
     } else {
       for (uint32_t i = 0; i < 4; i++)
-        restartQueries(cmd, type, i);
+        restartQueries(cmd, type, i, viewCount);
     }
   }
 
@@ -375,11 +425,13 @@ namespace dxvk {
           VkQueryType           type) {
     m_activeTypes &= ~getQueryTypeBit(type);
 
+    // The type is inactive, so this only ends the
+    // GPU queries and the view count is irrelevant.
     if (likely(type != VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)) {
-      restartQueries(cmd, type, 0);
+      restartQueries(cmd, type, 0, 1u);
     } else {
       for (uint32_t i = 0; i < 4; i++)
-        restartQueries(cmd, type, i);
+        restartQueries(cmd, type, i, 1u);
     }
   }
 
@@ -387,7 +439,8 @@ namespace dxvk {
   void DxvkGpuQueryManager::restartQueries(
     const Rc<DxvkCommandList>&  cmd,
           VkQueryType           type,
-          uint32_t              index) {
+          uint32_t              index,
+          uint32_t              viewCount) {
     auto& array = m_activeQueries[getQueryTypeIndex(type, index)];
 
     // End active GPU query for the given type and index
@@ -408,6 +461,11 @@ namespace dxvk {
       array.gpuQuery = m_pool->allocQuery(type);
       auto handle = array.gpuQuery->getQuery();
 
+      // Inside a multiview render pass, beginning the query writes one
+      // result per view into consecutive slots. Record how many slots
+      // to read back before attaching the handle to any virtual query.
+      array.gpuQuery->setViewCount(viewCount);
+
       // If any active occlusion query has the precise flag set, we need
       // to respect it, otherwise just use a regular occlusion query.
       VkQueryControlFlags flags = 0u;
@@ -417,8 +475,9 @@ namespace dxvk {
         q->addGpuQuery(array.gpuQuery);
       }
 
-      // Actually reset and begin the query
-      cmd->resetQuery(handle.first, handle.second);
+      // Actually reset all owned slots and begin the query
+      cmd->resetQuery(handle.first, handle.second,
+        array.gpuQuery->getSlotCount());
 
       if (type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
         cmd->cmdBeginQueryIndexed(handle.first, handle.second, flags, index);

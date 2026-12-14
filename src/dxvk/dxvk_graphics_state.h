@@ -376,7 +376,14 @@ namespace dxvk {
    *
    * Compact representation of depth-stencil and color attachments,
    * as well as the read-only mask for the depth-stencil attachment,
-   * which needs to be known at pipeline compile time.
+   * which needs to be known at pipeline compile time, and the
+   * multiview view mask of the render pass (stereo rendering).
+   *
+   * Bit layout of the packed 64-bit word:
+   *   [ 0..55]  eight 7-bit color format indices
+   *   [56..58]  depth-stencil format (offset from E5B9G9R9, 1..7)
+   *   [59..60]  multiview view mask (0 = no multiview, 0b11 = stereo)
+   *   [61..62]  depth-stencil read-only aspects
    */
   class DxvkRtInfo {
 
@@ -388,10 +395,12 @@ namespace dxvk {
             uint32_t            colorFormatCount,
       const VkFormat*           colorFormats,
             VkFormat            depthStencilFormat,
-            VkImageAspectFlags  depthStencilReadOnlyAspects)
+            VkImageAspectFlags  depthStencilReadOnlyAspects,
+            uint32_t            viewMask = 0u)
     : m_packedData(0ull) {
       m_packedData |= encodeDepthStencilFormat(depthStencilFormat);
       m_packedData |= encodeDepthStencilAspects(depthStencilReadOnlyAspects);
+      m_packedData |= encodeViewMask(viewMask);
 
       for (uint32_t i = 0; i < colorFormatCount; i++)
         m_packedData |= encodeColorFormat(colorFormats[i], i);
@@ -409,12 +418,21 @@ namespace dxvk {
       return decodeDepthStencilAspects(m_packedData);
     }
 
+    uint32_t getViewMask() const {
+      return decodeViewMask(m_packedData);
+    }
+
   private:
 
     uint64_t m_packedData;
 
     static uint64_t encodeDepthStencilAspects(VkImageAspectFlags aspects) {
       return uint64_t(aspects) << 61;
+    }
+
+    static uint64_t encodeViewMask(uint32_t viewMask) {
+      // Only two views (stereo) fit into the packed word
+      return uint64_t(viewMask & 0x3u) << 59;
     }
 
     static uint64_t encodeDepthStencilFormat(VkFormat format) {
@@ -442,8 +460,13 @@ namespace dxvk {
       return VkImageAspectFlags((value >> 61) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
     }
 
+    static uint32_t decodeViewMask(uint64_t value) {
+      return uint32_t((value >> 59) & 0x3u);
+    }
+
     static VkFormat decodeDepthStencilFormat(uint64_t value) {
-      value = (value >> 56) & 0x1F;
+      // Depth-stencil formats are D16_UNORM..D32_SFLOAT_S8_UINT, 1..7
+      value = (value >> 56) & 0x7;
 
       return value
         ? VkFormat(value + uint64_t(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))

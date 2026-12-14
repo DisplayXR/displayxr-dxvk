@@ -12,6 +12,9 @@ dxvk_shaders = files([
   'shaders/dxvk_present_frag_ms_blit.frag',
   'shaders/dxvk_present_vert.vert',
 
+  'shaders/dxvk_stereo_depth_reduce.comp',
+  'shaders/dxvk_stereo_mono_reduce.comp',
+
   'hud/shaders/hud_chunk_frag_background.frag',
   'hud/shaders/hud_chunk_frag_visualize.frag',
   'hud/shaders/hud_chunk_vert_background.vert',
@@ -80,6 +83,11 @@ dxvk_src = [
   'dxvk_sparse.cpp',
   'dxvk_staging.cpp',
   'dxvk_stats.cpp',
+  'dxvk_stereo_autoconv.cpp',
+  'dxvk_stereo_monoprobe.cpp',
+  'dxvk_stereo_ceiling.cpp',
+  'dxvk_stereo_xr.cpp',
+  'dxvk_stereo_xr_overlay.cpp',
   'dxvk_swapchain_blitter.cpp',
   'dxvk_unbound.cpp',
   'dxvk_util.cpp',

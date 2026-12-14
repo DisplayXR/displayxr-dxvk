@@ -1,5 +1,8 @@
 #include "dxvk_instance.h"
 #include "dxvk_openxr.h"
+#include "dxvk_stereo_xr.h"
+
+#include "../util/util_env.h"
 
 #ifdef __GNUC__
 #pragma GCC diagnostic ignored "-Wnon-virtual-dtor"
@@ -41,10 +44,41 @@ namespace dxvk {
 
 
   void DxvkXrProvider::initInstanceExtensions() {
-    std::lock_guard<dxvk::mutex> lock(m_mutex);
+    std::unique_lock<dxvk::mutex> lock(m_mutex);
 
     if (!m_wineOxr)
       m_wineOxr = this->loadLibrary();
+
+    // Native Windows, stereo fork with a Vulkan session: ask the active
+    // runtime directly which extensions XR_KHR_vulkan_enable needs on the
+    // instance and device we are about to create. The runtime may create
+    // a DXGI factory through this very dxgi.dll while it starts, which
+    // re-enters here: the query runs unlocked, and a nested instance gets
+    // no XR extensions instead of waiting on itself.
+    if (!m_wineOxr && !m_initializedInsExt) {
+      if (m_queryingNative) {
+        Logger::info("OpenXR: Nested DXVK instance while querying the runtime, no XR extensions for it");
+        return;
+      }
+
+      m_queryingNative = true;
+      lock.unlock();
+
+      DxvkExtensionList insExtensions;
+      DxvkExtensionList devExtensions;
+      bool ok = queryNativeRuntime(insExtensions, devExtensions);
+
+      lock.lock();
+      m_queryingNative = false;
+
+      if (ok) {
+        m_insExtensions = std::move(insExtensions);
+        m_devExtensions = std::move(devExtensions);
+        m_initializedInsExt = true;
+        m_initializedDevExt = true;
+      }
+      return;
+    }
 
     if (!m_wineOxr || m_initializedInsExt)
       return;
@@ -79,6 +113,58 @@ namespace dxvk {
     m_initializedDevExt = true;
 
     this->shutdown();
+  }
+
+
+  bool DxvkXrProvider::queryNativeRuntime(
+          DxvkExtensionList&    insExtensions,
+          DxvkExtensionList&    devExtensions) {
+    // Same switch rule as D3D11Options (env::getEnvSwitch): the env var
+    // alone decides here, since this runs before the D3D11 options exist.
+    if (!env::getEnvSwitch("DXVK_STEREO_XR_VULKAN", false)
+     || !env::getEnvSwitch("DXVK_STEREO_XR", true))
+      return false;
+
+    // The extensions XR_KHR_vulkan_enable asks for (DisplayXR:
+    // oxr_vulkan.c, Windows). Asking the runtime itself is not possible
+    // here: its xrCreateInstance creates a Vulkan device, and the NVIDIA
+    // driver then creates a DXGI factory through this dxgi.dll, which
+    // waits on the DXVK instance under construction. All of them are
+    // core in Vulkan 1.1+/promoted, so enabling them on our device is
+    // harmless; DxvkStereoXr checks the runtime's own answer at session
+    // creation and warns about anything missing.
+    static const char* instanceNames[] = {
+      VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME,
+      VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+      VK_KHR_SURFACE_EXTENSION_NAME,
+      VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+    };
+
+    static const char* deviceNames[] = {
+      VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+      VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+      VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+      VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
+      VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+      VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+    };
+
+    for (const char* name : instanceNames)
+      insExtensions.push_back(vk::makeExtension(name));
+
+    for (const char* name : deviceNames)
+      devExtensions.push_back(vk::makeExtension(name));
+
+    Logger::info(str::format("OpenXR: Native Windows Vulkan session, enabling ", insExtensions.size(),
+      " instance and ", devExtensions.size(), " device extensions for XR_KHR_vulkan_enable"));
+    return true;
   }
 
 

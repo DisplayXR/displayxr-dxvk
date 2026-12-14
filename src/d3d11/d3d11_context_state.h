@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <vector>
 
 #include "d3d11_blend.h"
 #include "d3d11_buffer.h"
@@ -74,6 +75,27 @@ namespace dxvk {
   };
 
   using D3D11CbvBindings = D3D11ShaderStageState<D3D11ShaderStageCbvBinding>;
+
+  /**
+   * \brief Updates stereo view counter on a binding change
+   *
+   * Keeps the count of bound views on stereo-tagged textures in
+   * sync when one view replaces another in a binding slot.
+   * \param [in,out] Count Counter to update
+   * \param [in] pOldView Previously bound view, may be \c nullptr
+   * \param [in] pNewView Newly bound view, may be \c nullptr
+   */
+  template<typename T>
+  void UpdateStereoViewCount(
+          uint32_t&                 Count,
+    const T*                        pOldView,
+    const T*                        pNewView) {
+    if (unlikely(pOldView && pOldView->IsStereo()))
+      Count -= 1u;
+
+    if (unlikely(pNewView && pNewView->IsStereo()))
+      Count += 1u;
+  }
   
   /**
    * \brief Shader resource bindings
@@ -87,12 +109,17 @@ namespace dxvk {
 
     uint32_t maxCount = 0;
 
+    /// Number of bound views on stereo-tagged textures. Lets the
+    /// dispatch path decide on per-eye replay without scanning slots.
+    uint32_t stereoCount = 0;
+
     void reset() {
       for (uint32_t i = 0; i < maxCount; i++)
         views[i] = nullptr;
 
       hazardous.clear();
       maxCount = 0;
+      stereoCount = 0;
     }
   };
     
@@ -132,12 +159,17 @@ namespace dxvk {
 
     uint32_t maxCount = 0;
 
+    /// Number of bound views on stereo-tagged textures, see
+    /// D3D11ShaderStageSrvBinding::stereoCount.
+    uint32_t stereoCount = 0;
+
     void reset() {
       for (uint32_t i = 0; i < maxCount; i++)
         views[i] = nullptr;
 
       mask.clear();
       maxCount = 0;
+      stereoCount = 0;
     }
   };
 
@@ -205,6 +237,16 @@ namespace dxvk {
     UINT  minUav         = D3D11_1_UAV_SLOT_COUNT;
     UINT  maxUav         = 0u;
 
+    /// Whether any bound RTV or the DSV is on a stereo-tagged
+    /// texture. Recomputed whenever the framebuffer is bound, and
+    /// the one check every draw pays for per-eye classification.
+    bool  stereoTargets  = false;
+
+    /// d3d11.sbsUiSplit: width of the back buffer bound as render
+    /// target 0, or 0 when the option is off or it is not a back buffer.
+    UINT  sbsUiWidth     = 0u;
+    UINT  sbsUiHeight    = 0u;
+
     void reset() {
       for (uint32_t i = minUav; i < maxUav; i++)
         uavs[i] = nullptr;
@@ -227,9 +269,92 @@ namespace dxvk {
       maxRtv = 0u;
       minUav = D3D11_1_UAV_SLOT_COUNT;
       maxUav = 0u;
+
+      stereoTargets = false;
+      sbsUiWidth = 0u;
     }
   };
   
+  /**
+   * \brief Scene depth candidate
+   *
+   * Stereo fork (M3-AUTOCONV-DESIGN.md, section 3). One entry per
+   * stereo-tagged depth texture that was bound as the DSV, or cleared,
+   * during the current frame; keyed by the backend image. The draw
+   * counters are per frame, the clear evidence is sticky across frames
+   * so that a frame without a clear keeps its Z convention.
+   */
+  struct D3D11SceneDepthEntry {
+    /// Backend image of the depth texture (kept alive by the table)
+    Rc<DxvkImage> image;
+    /// Image size, for the width gate and the tie-break
+    VkExtent3D    extent = { };
+    /// Draws recorded with this DSV bound and depth testing enabled
+    uint32_t      depthTestedDraws = 0u;
+    /// Of those, draws with DepthFunc GREATER or GREATER_EQUAL
+    uint32_t      greaterDraws = 0u;
+    /// Of those, draws with DepthFunc LESS or LESS_EQUAL
+    uint32_t      lessDraws = 0u;
+    /// Consecutive frames without a depth-tested draw
+    uint32_t      idleFrames = 0u;
+    /// Whether a depth clear of this texture was ever seen
+    bool          clearSeen = false;
+    /// Depth value of the last clear
+    float         clearValue = 0.0f;
+  };
+
+  /**
+   * \brief Scene depth tracking state
+   *
+   * Lives on the context rather than in D3D11ContextState: device
+   * context state objects copy that struct wholesale, and this table
+   * is frame-scoped, not API state.
+   */
+  struct D3D11SceneDepthState {
+    /// Candidates seen this frame (and recently idle ones)
+    std::vector<D3D11SceneDepthEntry> entries;
+    /// Entry index for the DSV currently bound, -1 = none
+    int32_t                           current = -1;
+    /// The DSV the current entry was resolved for; the draw path
+    /// checks it against the bound DSV so that a state reset that
+    /// bypasses BindFramebuffer can never count into a stale entry
+    const D3D11DepthStencilView*      currentDsv = nullptr;
+
+    /**
+     * \brief Finds or creates the entry for an image
+     * \param [in] image Backend image
+     * \returns Entry index
+     */
+    int32_t find(DxvkImage* image) {
+      for (size_t i = 0; i < entries.size(); i++) {
+        if (entries[i].image.ptr() == image)
+          return int32_t(i);
+      }
+
+      auto& e = entries.emplace_back();
+      e.image = Rc<DxvkImage>(image);
+      e.extent = image->info().extent;
+      return int32_t(entries.size() - 1u);
+    }
+  };
+
+  /**
+   * \brief Scene depth pick
+   *
+   * The depth texture picked for the previous completed frame, see
+   * D3D11CommonContext::RotateSceneDepthFrame. Null image = no pick.
+   */
+  struct D3D11SceneDepthPick {
+    /// Picked depth image, null if no candidate qualified
+    Rc<DxvkImage> image;
+    /// Z convention: 0 = undetected, 1 = reverse-Z, 2 = forward-Z
+    uint32_t      mode = 0u;
+    /// Image size, for the log line
+    VkExtent3D    extent = { };
+    /// Depth-tested draws into it during that frame
+    uint32_t      depthTestedDraws = 0u;
+  };
+
   /**
    * \brief Indirect draw state
    *

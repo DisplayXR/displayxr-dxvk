@@ -363,6 +363,9 @@ namespace dxvk {
         rtInfo.stencilAttachmentFormat = rtDepthFormat;
     }
 
+    // Multiview view mask, must match the render pass instance
+    rtInfo.viewMask = state.rt.getViewMask();
+
     // Set up multisample state based on shader info as well
     // as rasterization state and render target sample counts.
     msInfo.rasterizationSamples = VkSampleCountFlagBits(state.ms.sampleCount());
@@ -395,6 +398,7 @@ namespace dxvk {
     bool eq = rtInfo.colorAttachmentCount     == other.rtInfo.colorAttachmentCount
            && rtInfo.depthAttachmentFormat    == other.rtInfo.depthAttachmentFormat
            && rtInfo.stencilAttachmentFormat  == other.rtInfo.stencilAttachmentFormat
+           && rtInfo.viewMask                 == other.rtInfo.viewMask
            && cbInfo.logicOpEnable            == other.cbInfo.logicOpEnable
            && cbInfo.logicOp                  == other.cbInfo.logicOp
            && cbInfo.attachmentCount          == other.cbInfo.attachmentCount
@@ -437,6 +441,7 @@ namespace dxvk {
     hash.add(uint32_t(rtInfo.colorAttachmentCount));
     hash.add(uint32_t(rtInfo.depthAttachmentFormat));
     hash.add(uint32_t(rtInfo.stencilAttachmentFormat));
+    hash.add(uint32_t(rtInfo.viewMask));
     hash.add(uint32_t(cbInfo.logicOpEnable));
     hash.add(uint32_t(cbInfo.logicOp));
     hash.add(uint32_t(cbInfo.attachmentCount));
@@ -1242,6 +1247,12 @@ namespace dxvk {
     if (!m_device->canUseGraphicsPipelineLibrary())
       return false;
 
+    // The shader pipeline libraries are compiled with a zero view mask
+    // and all libraries linked into one pipeline must agree on it, so
+    // multiview (stereo) pipelines always take the optimized path.
+    if (state.rt.getViewMask())
+      return false;
+
     // We do not implement setting certain rarely used render
     // states dynamically since they are generally not used
     bool isLineRendering = DxvkGraphicsPipelinePreRasterizationState::isLineRendering(m_shaders, state);
@@ -1484,6 +1495,12 @@ namespace dxvk {
     if (m_device->canUseDescriptorBuffer())
       flags.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
 
+    // Pipelines with rasterizer discard do not get the full rendering
+    // info, but the pre-rasterization state must still agree with the
+    // view mask of the render pass instance when multiview is used.
+    VkPipelineRenderingCreateInfo rtViewMaskInfo = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+    rtViewMaskInfo.viewMask       = key.foState.rtInfo.viewMask;
+
     VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     info.stageCount               = stageInfo.getStageCount();
     info.pStages                  = stageInfo.getStageInfos();
@@ -1503,6 +1520,8 @@ namespace dxvk {
       info.pMultisampleState      = &key.foState.msInfo;
       info.pDepthStencilState     = &key.fsState.dsInfo;
       info.pColorBlendState       = &key.foState.cbInfo;
+    } else if (rtViewMaskInfo.viewMask) {
+      info.pNext                  = &rtViewMaskInfo;
     }
 
     if (flags.flags)

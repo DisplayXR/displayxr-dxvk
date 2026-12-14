@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <mutex>
 #include <vector>
 
@@ -459,6 +461,22 @@ namespace dxvk {
       return &m_d3d11Options;
     }
 
+    /**
+     * \brief Records the back buffer size (stereo mode)
+     *
+     * Render targets whose shape matches the back buffer are
+     * the ones that carry per-eye content, see
+     * D3D11CommonTexture::DetermineStereo.
+     */
+    void NotifyStereoBackBufferSize(uint32_t Width, uint32_t Height) {
+      m_stereoBackBufferWidth.store(Width);
+      m_stereoBackBufferHeight.store(Height);
+    }
+
+    VkExtent2D GetStereoBackBufferSize() const {
+      return VkExtent2D { m_stereoBackBufferWidth.load(), m_stereoBackBufferHeight.load() };
+    }
+
     D3D10Device* GetD3D10Interface() const {
       return m_d3d10Device;
     }
@@ -502,6 +520,9 @@ namespace dxvk {
     
     const DXGIVkFormatTable         m_d3d11Formats;
     const D3D11Options              m_d3d11Options;
+
+    std::atomic<uint32_t>           m_stereoBackBufferWidth  = { 0u };
+    std::atomic<uint32_t>           m_stereoBackBufferHeight = { 0u };
 
     DxvkShaderOptions               m_shaderOptions = { };
 
@@ -577,10 +598,21 @@ namespace dxvk {
       const Rc<DxvkDevice>&             Device,
       const D3D11Options&               Options);
 
+    static D3D11Options CreateOptions(
+      const Rc<DxvkDevice>&             Device);
+
     static bool ConvertRuntimeDescriptor(
       UINT                       size,
       const union d3dkmt_desc&   d3dkmt,
       D3D11_COMMON_TEXTURE_DESC* desc);
+
+    /// True under Wine/Proton, false on native Windows
+    static bool IsWine();
+
+    /// Native Windows: description of a texture the system D3D11 runtime shared
+    bool QueryNativeSharedTextureDesc(
+            HANDLE                      hResource,
+            D3D11_COMMON_TEXTURE_DESC*  pDesc);
 
   };
   
