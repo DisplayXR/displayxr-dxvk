@@ -1651,6 +1651,36 @@ namespace dxvk {
       : raw ? (rawFromFov ? sepFov : sepRaw)
             : sepFov;
 
+    // No tracked eyes (the display is 2D so the tracker rests, or nobody is
+    // in front of it): the located views sit at one point, both eyes render
+    // the same picture, automatic 2D takes that for flat content and keeps
+    // the display in 2D, and the tracker never starts. Such a pair becomes a
+    // standing one, 63 mm apart about the reported point, so real depth
+    // brings the display back to 3D and the tracked eyes take over.
+    constexpr float StandingEyeSpacing = 0.063f;
+    constexpr float StandingDistance   = 0.6f;
+
+    float standingHalfWidth = m_viewRigEnabled
+      && std::isfinite(m_viewRaw.canvasSizeMeters.width) && m_viewRaw.canvasSizeMeters.width > 0.0f
+      ? 0.5f * m_viewRaw.canvasSizeMeters.width
+      : displayHalfWidth;
+
+    bool standing = !rawRig && standingHalfWidth > 0.0f
+      && std::abs(sep[1] - sep[0]) * standingHalfWidth < MinEyeSpacing;
+
+    if (standing) {
+      float center = 0.5f * (sep[0] + sep[1]);
+      float offset = 0.5f * StandingEyeSpacing / standingHalfWidth;
+      sep[0] = center - offset;
+      sep[1] = center + offset;
+    }
+
+    if (standing != std::exchange(m_standingEyes, standing)) {
+      Logger::info(standing
+        ? "DxvkStereoXr: no tracked eyes, using a standing pair 63 mm apart"
+        : "DxvkStereoXr: tracked eyes, used as reported");
+    }
+
     // The common part of the two shifts is a pan of the whole scene
     // towards the viewer's side (a point at infinity sits straight in
     // front of each eye). Physically right for a window into the world;
@@ -1708,6 +1738,14 @@ namespace dxvk {
       m_params.convergenceMeters = rigConvergence;
     else if (convergenceCount)
       m_params.convergenceMeters = convergenceSum / float(convergenceCount);
+
+    // A standing pair needs a viewer distance: without one every point
+    // shifts alike and the picture would measure flat again
+    if (standing && !(m_params.convergenceMeters > MinViewerDistance)) {
+      m_params.convergenceMeters = m_comfortEnabled && m_comfort.viewerDistanceMeters > MinViewerDistance
+        ? m_comfort.viewerDistanceMeters
+        : StandingDistance;
+    }
 
     // Log the first derivation of a session, every change of source, and
     // every convergence change of more than 20 %, but never more than
