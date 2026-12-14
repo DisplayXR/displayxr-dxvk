@@ -485,6 +485,7 @@ namespace dxvk {
     bool                          m_warnedRawUntracked   = false;
     bool                          m_warnedRawRigFallback = false;
     bool                          m_warnedCoincidentEyes = false;
+    bool                          m_standingEyes         = false;
     bool                          m_warnedRawRigDropped  = false;
 
     bool initInstance();
