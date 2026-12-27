@@ -4840,21 +4840,43 @@ namespace dxvk {
         depthBiasRepresentation.depthBiasRepresentation = FormatToDepthBiasRepresentation(m_state.om.dsv->GetViewFormat());
     }
 
-    // d3d11.sbsUiSplit: is render target 0 a swap chain back buffer?
+    // d3d11.sbsUiSplit: is render target 0 a swap chain back buffer, or with
+    // d3d11.sbsUiSplitOffscreen a target with the back buffer's size?
     if (unlikely(m_parent->GetOptions()->sbsUiSplit)) {
       UINT sbsUiWidth = 0u;
       UINT sbsUiHeight = 0u;
+      bool sbsUiOffscreen = false;
+
+      m_state.om.sbsRt0Width = 0u;
+      m_state.om.sbsRt0Height = 0u;
 
       if (m_state.om.rtvs[0] != nullptr) {
         auto texture = GetCommonTexture(m_state.om.rtvs[0]->GetRawResource());
 
-        if (texture && (texture->GetDxgiUsage() & DXGI_USAGE_BACK_BUFFER))
-          sbsUiWidth = texture->Desc()->Width;
-          sbsUiHeight = texture->Desc()->Height;
+        if (texture) {
+          UINT w = texture->Desc()->Width;
+          UINT h = texture->Desc()->Height;
+
+          if (texture->GetDxgiUsage() & DXGI_USAGE_BACK_BUFFER) {
+            sbsUiWidth = w;
+            sbsUiHeight = h;
+            m_sbsBackWidth = w;
+            m_sbsBackHeight = h;
+          } else if (m_parent->GetOptions()->sbsUiSplitOffscreen
+                  && m_sbsBackWidth && w == m_sbsBackWidth && h == m_sbsBackHeight) {
+            sbsUiWidth = w;
+            sbsUiHeight = h;
+            sbsUiOffscreen = true;
+          } else if (unlikely(SbsUiDiagOn())) {
+            m_state.om.sbsRt0Width = w;
+            m_state.om.sbsRt0Height = h;
+          }
+        }
       }
 
       m_state.om.sbsUiWidth = sbsUiWidth;
       m_state.om.sbsUiHeight = sbsUiHeight;
+      m_state.om.sbsUiOffscreen = sbsUiOffscreen;
     }
 
     // Stereo mode: the one bit every draw checks for per-eye replay.

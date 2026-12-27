@@ -247,6 +247,13 @@ namespace dxvk {
     UINT  sbsUiWidth     = 0u;
     UINT  sbsUiHeight    = 0u;
 
+    /// d3d11.sbsUiSplitOffscreen: render target 0 is not the back buffer but has its size
+    bool  sbsUiOffscreen = false;
+
+    /// DXVK_SBS_UI_DIAG: size of render target 0 when no split applies to it
+    UINT  sbsRt0Width    = 0u;
+    UINT  sbsRt0Height   = 0u;
+
     void reset() {
       for (uint32_t i = minUav; i < maxUav; i++)
         uavs[i] = nullptr;
@@ -272,6 +279,10 @@ namespace dxvk {
 
       stereoTargets = false;
       sbsUiWidth = 0u;
+      sbsUiHeight = 0u;
+      sbsUiOffscreen = false;
+      sbsRt0Width = 0u;
+      sbsRt0Height = 0u;
     }
   };
   
