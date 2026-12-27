@@ -328,7 +328,9 @@ namespace dxvk {
     /// one flat picture (identical, or identical up to a single horizontal
     /// shift) for about half a second, the display is switched to 2D
     /// (XR_DXR_display_info) and both views show the left eye. Back to 3D
-    /// on the second probe that sees depth. XR output only.
+    /// on the second probe that sees depth. A picture with too little in
+    /// it to tell (black, uniform) and a measure close to a limit decide
+    /// nothing: the display stays as it is. XR output only.
     /// Env: DXVK_STEREO_AUTO_2D=0/1 overrides d3d11.stereoAuto2D.
     bool stereoAuto2D = true;
 

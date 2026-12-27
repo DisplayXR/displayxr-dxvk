@@ -28,10 +28,28 @@
  *     Measured: a flat menu at a fixed depth leaves about 1.1 after the best
  *     shift (sampling noise); real stereo stays far above 3. The ratio guards
  *     low-contrast 3D scenes, where everything is small.
+ *
+ *     "Nearly identical" is relative to the picture, not only an absolute
+ *     number: the SIGNAL is the left eye's difference from itself moved by one
+ *     cell, which is what one cell of disparity over the whole picture would
+ *     measure. Identical eyes differ by less than unshifted_signal_ratio of
+ *     it (and by less than unshifted_max). A dark picture has a small
+ *     difference whatever its depth: a title screen of stars and a logo on
+ *     black measured 2.9 to 3.1 unshifted with a signal of 2.5 to 2.7 (a
+ *     ratio of 1.1 to 1.2) and 2.1 to 2.3 after the best shift, real depth
+ *     that an absolute 3.0 alone called flat on every other probe.
+ *
+ *     The verdict has three values. Flat (1) and depth (0) are separated by a
+ *     dead band: every limit is widened by the factor `band` before a probe
+ *     counts as depth. In between, and when the signal is below min_signal
+ *     (a black or uniform picture, or one without horizontal structure, on
+ *     which no disparity could show), the probe is UNDECIDED (-1).
  *  3. The HYSTERESIS (dxr_flat_update): 2D after enter_probes consecutive flat
  *     probes (about half a second at ten probes a second), 3D again on the
  *     leave_probes-th consecutive probe that sees depth, so a scene cut never
- *     flickers the lens.
+ *     flickers the lens. An undecided probe ends both runs and holds the
+ *     state the display is in, so a measure that hovers at a limit cannot
+ *     switch the display back and forth.
  */
 #pragma once
 
@@ -50,6 +68,9 @@ struct dxr_flat_params
 	double residual_max;   //!< the best shift must leave less than this ...
 	double residual_ratio; //!< ... and less than this fraction of the unshifted difference
 	double max_shift_frac; //!< widest shift searched, as a fraction of the eye's width
+	double unshifted_signal_ratio; //!< ... and this close relative to the signal (see dxr_flat_signal)
+	double min_signal;     //!< below this signal a probe decides nothing (luma 0..255)
+	double band;           //!< dead band: limits times this before a probe counts as depth (>= 1)
 	uint32_t enter_probes; //!< consecutive flat probes before 2D
 	uint32_t leave_probes; //!< consecutive depth probes before 3D again
 };
@@ -62,6 +83,9 @@ dxr_flat_params_default(void)
 	p.residual_max = 3.0;
 	p.residual_ratio = 0.3;
 	p.max_shift_frac = 0.2;
+	p.unshifted_signal_ratio = 0.25;
+	p.min_signal = 0.1;
+	p.band = 1.5;
 	p.enter_probes = 5;
 	p.leave_probes = 2;
 	return p;
@@ -148,13 +172,35 @@ dxr_flat_eye_difference(const float *left, const float *right, double shift)
 	return count > 0 ? sum / count : 0.0;
 }
 
+/*!
+ * How much one cell of disparity would show on this picture: the mean
+ * absolute difference between @p eye and itself moved by one cell. Zero on a
+ * uniform picture (all black included) and on one that only varies
+ * vertically; small on a dark one.
+ */
+static inline double
+dxr_flat_signal(const float *eye)
+{
+	return dxr_flat_eye_difference(eye, eye, 1.0);
+}
+
 struct dxr_flat_measurement
 {
-	int flat;          //!< the verdict
+	int flat;          //!< the verdict: 1 flat, 0 depth, -1 undecided (too little signal, or in the dead band)
 	double unshifted;  //!< difference at shift 0
 	double best;       //!< smallest difference found
 	double best_shift; //!< where (cells; right eye content sits best_shift cells left of the left eye's)
+	double signal;     //!< dxr_flat_signal of the left eye
 };
+
+//! The flat rule with every limit scaled by @p k (1 = flat, band = not depth).
+static inline int
+dxr_flat_rule(const struct dxr_flat_measurement *m, const struct dxr_flat_params *p, double k)
+{
+	const int identical = m->unshifted < k * p->unshifted_max && m->unshifted < k * p->unshifted_signal_ratio * m->signal;
+	const int one_shift = m->best < k * p->residual_max && m->best < k * p->residual_ratio * m->unshifted;
+	return identical || one_shift;
+}
 
 //! Measure one probe: are the two eye grids one flat picture?
 static inline struct dxr_flat_measurement
@@ -181,7 +227,14 @@ dxr_flat_measure(const float *left, const float *right, const struct dxr_flat_pa
 			m.best_shift = s;
 		}
 	}
-	m.flat = m.unshifted < p->unshifted_max || (m.best < p->residual_max && m.best < p->residual_ratio * m.unshifted);
+	m.signal = dxr_flat_signal(left);
+	if (m.signal < p->min_signal) {
+		m.flat = -1;
+	} else if (dxr_flat_rule(&m, p, 1.0)) {
+		m.flat = 1;
+	} else {
+		m.flat = dxr_flat_rule(&m, p, p->band) ? -1 : 0;
+	}
 	return m;
 }
 
@@ -193,7 +246,8 @@ struct dxr_flat_state
 };
 
 /*!
- * Feed one probe verdict. Returns the state the display should be in now:
+ * Feed one probe verdict (dxr_flat_measurement::flat; an undecided one ends
+ * both runs, which holds the state). Returns the state the display should be in now:
  * 1 = 2D, 0 = 3D. When it differs from state->display_2d the caller requests
  * that mode and, once the request succeeded, records it with
  * dxr_flat_commit; a failed request is simply retried on the next probe.
@@ -201,8 +255,8 @@ struct dxr_flat_state
 static inline int
 dxr_flat_update(struct dxr_flat_state *s, int flat, const struct dxr_flat_params *p)
 {
-	s->flat_streak = flat ? s->flat_streak + 1 : 0;
-	s->depth_streak = flat ? 0 : s->depth_streak + 1;
+	s->flat_streak = flat > 0 ? s->flat_streak + 1 : 0;
+	s->depth_streak = flat == 0 ? s->depth_streak + 1 : 0;
 	return s->display_2d ? (s->depth_streak < p->leave_probes) : (s->flat_streak >= p->enter_probes);
 }
 

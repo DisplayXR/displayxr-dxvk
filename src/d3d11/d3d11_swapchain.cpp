@@ -545,7 +545,7 @@ namespace dxvk {
 
       if (unlikely(logProbes)) {
         Logger::info(str::format("D3D11: Stereo automatic 2D probe: flat ", m.flat, " difference ", m.unshifted,
-          " best ", m.best, " at ", m.best_shift, " display_2d ", m_stereoFlatState.display_2d,
+          " best ", m.best, " at ", m.best_shift, " signal ", m.signal, " display_2d ", m_stereoFlatState.display_2d,
           " sep ", m_stereoParams.sepL, "/", m_stereoParams.sepR, " sepY ", m_stereoParams.sepY));
       }
 
@@ -562,7 +562,7 @@ namespace dxvk {
       Logger::info(str::format("D3D11: Stereo automatic 2D: ",
         want2D ? "the eyes show a flat picture, display switched to 2D"
                : "the eyes show depth, display switched to 3D",
-        " (difference ", m.unshifted, ", best ", m.best, " at shift ", m.best_shift, " cells)"));
+        " (difference ", m.unshifted, ", best ", m.best, " at shift ", m.best_shift, " cells, signal ", m.signal, ")"));
     }
 
     // Only while the session runs: the frames between would be wasted
