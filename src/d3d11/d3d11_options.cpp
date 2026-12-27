@@ -75,6 +75,8 @@ namespace dxvk {
 
     this->sbsUiSplit = config.getOption<bool>("d3d11.sbsUiSplit", false);
     this->sbsUiSplit = env::getEnvSwitch("DXVK_SBS_UI_SPLIT", this->sbsUiSplit);
+    this->sbsUiSplitOffscreen = config.getOption<bool>("d3d11.sbsUiSplitOffscreen", false);
+    this->sbsUiSplitOffscreen = env::getEnvSwitch("DXVK_SBS_UI_SPLIT_OFFSCREEN", this->sbsUiSplitOffscreen);
     this->sbsUiShift = config.getOption<float>("d3d11.sbsUiShift", 0.0f);
     if (std::string v = env::getEnvVar("DXVK_SBS_UI_SHIFT"); !v.empty())
       this->sbsUiShift = float(std::atof(v.c_str()));

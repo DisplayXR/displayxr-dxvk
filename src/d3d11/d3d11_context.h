@@ -1567,14 +1567,63 @@ namespace dxvk {
       });
     }
 
+    // d3d11.sbsUiSplit: size of the last back buffer bound as render target 0
+    UINT m_sbsBackWidth = 0u, m_sbsBackHeight = 0u;
+
+    static bool SbsUiDiagOn() {
+      static const bool on = env::getEnvVar("DXVK_SBS_UI_DIAG") == "1";
+      return on;
+    }
+
+    // Diagnostic counters (DXVK_SBS_UI_DIAG=1): which path each draw
+    // that crosses the centre of a wide target takes. One set shared by
+    // every context and not locked: contexts recording on several threads
+    // can race on it. Diagnostic only, off unless the variable is set.
+    struct SbsUiDiag {
+      uint64_t draws = 0u, crossBack = 0u, split = 0u, screenCopy = 0u, crossOther = 0u, crossBackShaped = 0u, offscreenSplit = 0u, offscreenOpaque = 0u;
+      UINT otherW = 0u, otherH = 0u, copyW = 0u, copyH = 0u, backW = 0u, backH = 0u;
+    };
+
+    void SbsUiDiagNote(int kind, UINT w = 0u, UINT h = 0u) {
+      if (likely(!SbsUiDiagOn()))
+        return;
+      static SbsUiDiag d;
+      d.draws++;
+      if (kind == 1) { d.crossBack++; d.backW = w; d.backH = h; }
+      if (kind == 2) d.split++;
+      if (kind == 3) { d.screenCopy++; d.copyW = w; d.copyH = h; }
+      if (kind == 4) { d.crossOther++; d.otherW = w; d.otherH = h; }
+      if (kind == 5) { d.crossOther++; d.crossBackShaped++; }
+      if (kind == 6) d.offscreenSplit++;
+      if (kind == 7) d.offscreenOpaque++;
+      if (d.draws >= 20000u) {
+        Logger::info(str::format("D3D11: sbsUiSplit diag: ", d.draws, " draws; crossing the centre of the back buffer ", d.crossBack,
+          " (", d.backW, "x", d.backH, "), split ", d.split, ", kept whole as a screen copy ", d.screenCopy,
+          " (slot 0 ", d.copyW, "x", d.copyH, "); crossing the centre of another target ", d.crossOther,
+          " (last ", d.otherW, "x", d.otherH, "), of them the back buffer's size ", d.crossBackShaped,
+          "; offscreen: split ", d.offscreenSplit, ", kept whole as opaque ", d.offscreenOpaque));
+        d = SbsUiDiag();
+      }
+    }
+
     // d3d11.sbsUiSplit: the game draws its own side-by-side pair into the
     // back buffer. A back buffer draw whose viewport crosses the centre
     // line is 2D content drawn once over both eyes: draw it once per half,
-    // squeezed to the half, the two copies sbsUiShift pixels apart.
+    // squeezed to the half, the two copies sbsUiShift pixels apart. With
+    // d3d11.sbsUiSplitOffscreen the same applies to blended draws into a
+    // render target with the back buffer's size.
     template<typename Cmd>
     bool TryEmitSbsUiDraw(Cmd&& command) {
-      if (likely(!m_state.om.sbsUiWidth))
+      if (likely(!m_state.om.sbsUiWidth)) {
+        if (unlikely(m_state.om.sbsRt0Width && m_state.rs.numViewports == 1u)) {
+          const auto& ovp = m_state.rs.viewports[0];
+          float ohalf = 0.5f * float(m_state.om.sbsRt0Width);
+          bool cross = ovp.TopLeftX < ohalf - 1.0f && ovp.TopLeftX + ovp.Width > ohalf + 1.0f;
+          bool backShaped = m_state.om.sbsRt0Width == m_sbsBackWidth && m_state.om.sbsRt0Height == m_sbsBackHeight;
+          SbsUiDiagNote(cross ? (backShaped ? 5 : 4) : 0, m_state.om.sbsRt0Width, m_state.om.sbsRt0Height);
+        }
         return false;
+      }
 
       if (m_state.rs.numViewports != 1u)
         return false;
@@ -1582,8 +1631,25 @@ namespace dxvk {
       const auto& vp = m_state.rs.viewports[0];
       float half = 0.5f * float(m_state.om.sbsUiWidth);
 
-      if (!(vp.TopLeftX < half - 1.0f && vp.TopLeftX + vp.Width > half + 1.0f))
+      if (!(vp.TopLeftX < half - 1.0f && vp.TopLeftX + vp.Width > half + 1.0f)) {
+        SbsUiDiagNote(0);
         return false;
+      }
+
+      if (!m_state.om.sbsUiOffscreen)
+        SbsUiDiagNote(1, m_state.om.sbsUiWidth, m_state.om.sbsUiHeight);
+
+      // Offscreen (d3d11.sbsUiSplitOffscreen): only blended draws are 2D. A
+      // full-screen pass that writes the whole pair without blending is part
+      // of the scene and stays one draw.
+      if (m_state.om.sbsUiOffscreen) {
+        const auto* cb = m_state.om.cbState.ptr();
+
+        if (!cb || !cb->Desc().RenderTarget[0].BlendEnable) {
+          SbsUiDiagNote(7);
+          return false;
+        }
+      }
 
       // A draw that samples a copy of the screen (a blurred backdrop
       // behind a menu) already holds both eyes side by side: it stays
@@ -1596,8 +1662,10 @@ namespace dxvk {
           uint64_t a = uint64_t(texture->Desc()->Width) * m_state.om.sbsUiHeight;
           uint64_t b = uint64_t(texture->Desc()->Height) * m_state.om.sbsUiWidth;
 
-          if (a * 100u <= b * 101u && b * 100u <= a * 101u)
+          if (a * 100u <= b * 101u && b * 100u <= a * 101u) {
+            SbsUiDiagNote(3, texture->Desc()->Width, texture->Desc()->Height);
             return false;
+          }
         }
       }
 
@@ -1636,6 +1704,8 @@ namespace dxvk {
             uint32_t(std::max(sr.top, sr.bottom) - sr.top) };
         }
       }
+
+      SbsUiDiagNote(m_state.om.sbsUiOffscreen ? 6 : 2);
 
       EmitCs([
         cViewports = v,

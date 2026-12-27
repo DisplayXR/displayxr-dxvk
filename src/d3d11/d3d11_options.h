@@ -162,6 +162,13 @@ namespace dxvk {
     /// d3d11.stereo.
     bool sbsUiSplit = false;
 
+    /// d3d11.sbsUiSplitOffscreen: with sbsUiSplit, also split blended draws
+    /// that cross the centre of a render target with the back buffer's size
+    /// that is not the back buffer: for an engine that draws its 2D into a
+    /// screen-sized target and composites it onto the back buffer in one
+    /// full-screen pass (that pass stays one draw, as a screen copy).
+    bool sbsUiSplitOffscreen = false;
+
     /// d3d11.sbsUiShift: horizontal offset between the two copies, in back
     /// buffer pixels. 0 = at the screen plane, positive = behind it.
     float sbsUiShift = 0.0f;
