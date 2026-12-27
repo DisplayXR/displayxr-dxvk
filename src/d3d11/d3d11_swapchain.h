@@ -166,6 +166,16 @@ namespace dxvk {
     std::shared_ptr<DxvkStereoMonoProbe> m_stereoMonoProbe;
     dxr_flat_state            m_stereoFlatState = { };
 
+    // Entering 2D takes StereoFlatReenterFactor times the detector's run
+    // of flat probes within StereoFlatReenterTime of leaving it, and for
+    // a flat verdict at or above StereoFlatClearMax (normalised residual).
+    constexpr static uint32_t StereoFlatReenterFactor = 3u;
+    constexpr static double   StereoFlatClearMax      = 0.25;
+    constexpr static std::chrono::seconds StereoFlatReenterTime = std::chrono::seconds(5);
+
+    bool                      m_stereoFlatLeft = false;
+    dxvk::high_resolution_clock::time_point m_stereoFlatLeaveTime = { };
+
     // Stereo fork (M2 step 3): shift parameters last pushed to the
     // immediate context, and whether they came from the located
     // views (true) or are the option values the context constructor
