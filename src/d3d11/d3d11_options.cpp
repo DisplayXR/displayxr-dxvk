@@ -108,7 +108,7 @@ namespace dxvk {
     this->stereoViewCbStructure = config.getOption<bool>("d3d11.stereoViewCbStructure", false);
     this->stereoVertical = config.getOption<bool>("d3d11.stereoVertical", true);
     this->stereoComfort         = config.getOption<bool>("d3d11.stereoComfort", true);
-    this->stereoComfortZone     = config.getOption<std::string>("d3d11.stereoComfortZone", "runtime");
+    this->stereoComfortZone     = config.getOption<std::string>("d3d11.stereoComfortZone", "percival");
     this->stereoXrForceIpc      = config.getOption<bool>("d3d11.stereoXrForceIpc", true);
 
     // Default is "all": every geometry draw is rendered as two mono per-eye
@@ -248,7 +248,7 @@ namespace dxvk {
 
     // String options come back empty when unset
     if (this->stereoComfortZone.empty())
-      this->stereoComfortZone = "runtime";
+      this->stereoComfortZone = "percival";
 
     std::string stereoComfortZoneEnv = env::getEnvVar("DXVK_STEREO_COMFORT_ZONE");
     if (!stereoComfortZoneEnv.empty())

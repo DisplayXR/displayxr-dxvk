@@ -328,12 +328,12 @@ namespace dxvk {
     /// Env: DXVK_STEREO_COMFORT=0/1 overrides d3d11.stereoComfort.
     bool stereoComfort = true;
 
-    /// The comfort zone asked of the runtime: "runtime" (the runtime's
-    /// configured zone, the outer limit the depth placement guideline
-    /// names; the default), "shibata", "percival" (1/3 D each side) or a
-    /// number of diopters. The zone is a ceiling, per side: it never
-    /// moves the screen plane. Env: DXVK_STEREO_COMFORT_ZONE overrides it.
-    std::string stereoComfortZone = "runtime";
+    /// The comfort zone asked of the runtime: "percival" (1/3 D each side,
+    /// the default), "shibata", "runtime" (the runtime's configured zone)
+    /// or a number of diopters. The zone caps the gain and gives the
+    /// disparity ceiling its budgets; it never moves the screen plane.
+    /// Env: DXVK_STEREO_COMFORT_ZONE overrides it.
+    std::string stereoComfortZone = "percival";
 
     /// Native Windows: put the OpenXR runtime in IPC mode (XRT_FORCE_MODE=ipc in this
     /// process before the runtime loads). The runtime's in-process compositor cannot
