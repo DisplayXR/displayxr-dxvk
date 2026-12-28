@@ -617,6 +617,9 @@ namespace dxvk {
       // same meaning; the reduction grid is fixed at GridWidth x
       // GridHeight, d3d11.stereoAutoConvGrid has no counterpart.
       m_stereoAutoConv = std::make_shared<DxvkStereoAutoConv>(m_device);
+      m_stereoAutoConv->setPlaneRule(options->stereoAutoConvSubject
+        ? DxvkStereoPlaneRule::Subject
+        : DxvkStereoPlaneRule::Stereographer);
 
       u_lift_autoconv_params& est = m_stereoAutoConv->estimatorParams();
       est.percentile     = options->stereoAutoConvPercentile;
@@ -689,8 +692,12 @@ namespace dxvk {
       options->stereoUnitsPerMeter > 0.0f
         ? str::format(", ", options->stereoUnitsPerMeter, " units/m") : std::string(),
       m_stereoAutoConv != nullptr
-        ? str::format(", ", options->stereoAutoConvRateHz, " Hz, p", options->stereoAutoConvPercentile,
-            ", min confidence ", options->stereoAutoConvMinConfidence) : std::string(),
+        ? str::format(", ", options->stereoAutoConvRateHz, " Hz, ",
+            options->stereoAutoConvSubject ? "subject rule" : "stereographer rule",
+            ", p", options->stereoAutoConvPercentile,
+            ", tau ", options->stereoAutoConvTau, " / ", options->stereoAutoConvTauCut, " s",
+            options->stereoAutoConvSubject
+              ? str::format(", min confidence ", options->stereoAutoConvMinConfidence) : std::string()) : std::string(),
       "), disparity ceiling ",
       m_stereoCeiling != nullptr
         ? str::format("budget ", options->stereoDisparityBudget,

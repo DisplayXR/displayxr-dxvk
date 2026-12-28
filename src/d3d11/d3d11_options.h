@@ -355,13 +355,24 @@ namespace dxvk {
     /// pre-M3 stereoConvergence default.
     float stereoAutoConvFallback = 2.0f;
 
-    /// Estimator tunables (§1, §6). Defaults are the runtime's
-    /// u_lift_autoconv defaults; see D3D11Options::stereoAutoConvGridW.
-    float    stereoAutoConvPercentile    = 80.0f;  ///< nearness percentile of the subject
+    /// Which statistic of the scene depth the plane follows, from
+    /// d3d11.stereoAutoConvRule = stereographer | subject.
+    /// stereographer (default): the plane at the centre-weighted
+    /// stereoAutoConvPercentile of nearness, followed as a distance with
+    /// stereoAutoConvTau / stereoAutoConvTauCut; the rule the DXR Play
+    /// presenter applies to an engine's own eye pair (78th percentile,
+    /// 1.5 s, 0.3 s after a cut). The Blend, FarExclude, Deadband,
+    /// CutJump and MinConfidence options do not apply to it.
+    /// subject: the runtime's u_lift_autoconv rule with all its options
+    /// (defaults then: percentile 80, tau 1.0, tau after a cut 0.05).
+    bool     stereoAutoConvSubject       = false;
+
+    /// Estimator tunables (§1, §6); see D3D11Options::stereoAutoConvGridW.
+    float    stereoAutoConvPercentile    = 78.0f;  ///< nearness percentile the plane sits at
     float    stereoAutoConvBlend         = 0.5f;   ///< mode_h = blend·pct_h + (1−blend)·peak_h
     float    stereoAutoConvFarExclude    = 0.15f;  ///< far fraction of the range ignored
-    float    stereoAutoConvTau           = 1.0f;   ///< follower time constant (s)
-    float    stereoAutoConvTauCut        = 0.05f;  ///< time constant after a confirmed cut (s)
+    float    stereoAutoConvTau           = 1.5f;   ///< follower time constant (s)
+    float    stereoAutoConvTauCut        = 0.3f;   ///< time constant after a confirmed cut (s)
     float    stereoAutoConvDeadband      = 0.04f;  ///< ignored change in h
     float    stereoAutoConvCutJump       = 0.25f;  ///< jump in h that counts as a cut
     float    stereoAutoConvMinConfidence = 0.06f;  ///< estimates below this never lock

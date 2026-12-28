@@ -265,6 +265,8 @@ namespace dxvk {
       double     p00 = 0.0;
       double     p11 = 0.0;
       double     p32 = 0.0;
+      double     p22 = 0.0;
+      uint32_t   serial = 0u;
     };
 
     CameraCache g_camera;
@@ -1774,6 +1776,8 @@ namespace dxvk {
       g_camera.p00 = P[0];
       g_camera.p11 = P[5];
       g_camera.p32 = P[14];
+      g_camera.p22 = P[10];
+      g_camera.serial += 1u;
       g_camera.valid = true;
     }
 
@@ -1858,6 +1862,22 @@ namespace dxvk {
     }
 
     return -1;
+  }
+
+
+  bool stereoViewCbLastCamera(
+          D3D11StereoViewCbCamera&    camera) {
+    std::lock_guard<std::mutex> lock(g_camera.mutex);
+
+    if (!g_camera.valid)
+      return false;
+
+    camera.p00 = g_camera.p00;
+    camera.p11 = g_camera.p11;
+    camera.p22 = g_camera.p22;
+    camera.p32 = g_camera.p32;
+    camera.serial = g_camera.serial;
+    return true;
   }
 
 

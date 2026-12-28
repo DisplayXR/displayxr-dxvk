@@ -1030,6 +1030,18 @@ namespace dxvk {
     DxvkImage*                  m_sceneDepthChallenger = nullptr;
     uint32_t                    m_sceneDepthChallengerFrames = 0u;
 
+    // Diagnostic, DXVK_STEREO_LAYER_LOG=1: the order of depth clears,
+    // camera uploads and draws of one frame, logged every few seconds.
+    // It shows whether a frame is drawn by more than one camera.
+    bool                        m_stereoLayerLog = false;
+    std::string                 m_stereoLayerLine;
+    uint32_t                    m_stereoLayerDraws[3] = { };
+    uint32_t                    m_stereoLayerFrame = 0u;
+    uint32_t                    m_stereoLayerCamera = 0u;
+
+    void StereoLayerEvent(
+      const std::string&                      Event);
+
     DxvkCsChunkRef AllocCsChunk();
     
     DxvkBufferSlice AllocStagingBuffer(
@@ -1105,6 +1117,14 @@ namespace dxvk {
      */
     void TrackSceneDepthDraw() {
       if constexpr (!IsDeferred) {
+        if (unlikely(m_stereoLayerLog)) {
+          auto dsState = m_state.om.dsState.ptr();
+          bool tracked = m_sceneDepth.current >= 0
+            && m_state.om.dsv.ptr() == m_sceneDepth.currentDsv;
+          bool tested = !dsState || dsState->Desc().DepthEnable;
+          m_stereoLayerDraws[tracked ? (tested ? 0u : 1u) : 2u] += 1u;
+        }
+
         if (likely(m_sceneDepth.current < 0))
           return;
 

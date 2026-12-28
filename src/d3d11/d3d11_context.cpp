@@ -4148,10 +4148,33 @@ namespace dxvk {
       if (view == nullptr)
         return;
 
-      auto& entry = m_sceneDepth.entries[m_sceneDepth.find(view->image())];
+      int32_t index = m_sceneDepth.find(view->image());
+      auto& entry = m_sceneDepth.entries[index];
       entry.clearSeen = true;
       entry.clearValue = Depth;
+
+      if (unlikely(m_stereoLayerLog))
+        StereoLayerEvent(str::format("clear#", index, "(", Depth, ")"));
     }
+  }
+
+
+  template<typename ContextType>
+  void D3D11CommonContext<ContextType>::StereoLayerEvent(
+    const std::string&                      Event) {
+    // Draws since the last event: depth-tested into a scene depth
+    // candidate / untested with one bound / anything else
+    if (m_stereoLayerDraws[0] || m_stereoLayerDraws[1] || m_stereoLayerDraws[2]) {
+      if (m_stereoLayerLine.size() < 1200u) {
+        m_stereoLayerLine += str::format(" draws(", m_stereoLayerDraws[0], "/",
+          m_stereoLayerDraws[1], "/", m_stereoLayerDraws[2], ")");
+      }
+
+      m_stereoLayerDraws[0] = m_stereoLayerDraws[1] = m_stereoLayerDraws[2] = 0u;
+    }
+
+    if (!Event.empty() && m_stereoLayerLine.size() < 1200u)
+      m_stereoLayerLine += " " + Event;
   }
 
 
@@ -4159,6 +4182,20 @@ namespace dxvk {
   void D3D11CommonContext<ContextType>::RotateSceneDepthFrame() {
     if constexpr (!IsDeferred) {
       auto& entries = m_sceneDepth.entries;
+
+      static const bool layerLog = env::getEnvVar("DXVK_STEREO_LAYER_LOG") == "1";
+      m_stereoLayerLog = layerLog;
+
+      if (unlikely(layerLog)) {
+        StereoLayerEvent(std::string());
+
+        if (!(m_stereoLayerFrame++ % 240u)) {
+          Logger::info(str::format("D3D11: stereo: frame layers (draws: depth-tested / untested / no scene depth):",
+            m_stereoLayerLine.empty() ? std::string(" none") : m_stereoLayerLine));
+        }
+
+        m_stereoLayerLine.clear();
+      }
 
       // Gate: a handful of depth-tested draws (a test scene has ~5; a game
       // hundreds) and at least half the back

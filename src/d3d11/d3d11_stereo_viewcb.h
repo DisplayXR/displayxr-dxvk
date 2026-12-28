@@ -59,6 +59,28 @@ namespace dxvk {
           bool                        screenScan = false);
 
   /**
+   * \brief Projection terms of the last camera a view buffer carried
+   *
+   * Row-vector projection P: p00 = P[0][0], p11 = P[1][1], p22 = P[2][2],
+   * p32 = P[3][2] (the term a reverse-Z depth value scales with, the near
+   * plane of an infinite projection). \c serial counts the cameras seen.
+   */
+  struct D3D11StereoViewCbCamera {
+    double   p00    = 0.0;
+    double   p11    = 0.0;
+    double   p22    = 0.0;
+    double   p32    = 0.0;
+    uint32_t serial = 0u;
+  };
+
+  /**
+   * \brief Reads the last recorded camera
+   * \returns \c false when no camera has been recorded yet
+   */
+  bool stereoViewCbLastCamera(
+          D3D11StereoViewCbCamera&    camera);
+
+  /**
    * \brief Enables the screen-space matrix profile
    *
    * Matrices built as an Unreal view's ScreenToTranslatedWorld times an

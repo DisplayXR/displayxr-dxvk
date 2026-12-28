@@ -453,6 +453,15 @@ namespace dxvk {
 
     m_stereoCbMatched++;
 
+    if (unlikely(m_stereoLayerLog)) {
+      D3D11StereoViewCbCamera camera;
+
+      if (stereoViewCbLastCamera(camera) && camera.serial != m_stereoLayerCamera) {
+        m_stereoLayerCamera = camera.serial;
+        StereoLayerEvent(str::format("camera(p00 ", camera.p00, " p22 ", camera.p22, " p32 ", camera.p32, ")"));
+      }
+    }
+
     // Stereo parameters as pushed to the shaders for the next draws, so the
     // patched matrices and the clip-space shift describe the same eyes.
     const D3D11StereoPushData& params = m_stereoParams;
