@@ -2,12 +2,14 @@
 
 #include "dxvk_format.h"
 
+#include "../util/util_env.h"
 #include "../util/util_time.h"
 #include "../util/log/log.h"
 
 #include <dxvk_stereo_depth_reduce.h>
 
 #include <algorithm>
+#include <fstream>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -68,6 +70,9 @@ namespace dxvk {
     m_nearH = 0.0f;
     m_farH = 0.0f;
     m_lastMeasureNs = 0u;
+    m_follow = DistanceFollower();
+    m_nearQ = 0.0f;
+    m_farQ = 0.0f;
   }
 
 
@@ -440,6 +445,12 @@ namespace dxvk {
       }
     }
 
+    if (m_rule != DxvkStereoPlaneRule::Subject) {
+      measureStereographer(blocks);
+      m_lastMeasureNs = nowNs;
+      return;
+    }
+
     if (haveGrid) {
       // Subject hysteresis: keep following the clump we follow.
       u_lift_autoconv_params params = m_params;
@@ -464,6 +475,200 @@ namespace dxvk {
     // unconfident value); the measurement is still counted.
     u_lift_autoconv_filter_measure(&m_filter, &m_filterParams, &estimate, nowNs);
     m_lastMeasureNs = nowNs;
+  }
+
+
+  void DxvkStereoAutoConv::measureStereographer(
+    const Block*                blocks) {
+    // The rule the DXR Play presenter applies to an engine's own eye pair,
+    // on the scene depth instead of a block match of the two pictures.
+    // There: the screen plane at the 22nd percentile of the measured
+    // disparities, nearest first (the 78th percentile of nearness), each
+    // block weighted (1 - u^2 / 2)(1 - v^2 / 2) with u, v in -1..1 from the
+    // picture's centre; at least 30 blocks; the median of the last three
+    // targets; a new target when it differs by more than 2 %; a change
+    // beyond 1.6 x either way is a cut and is followed fast. Disparity is
+    // monotonic in nearness, so the percentile of one is that of the other.
+    constexpr uint32_t MinBlocks    = 30u;
+    constexpr double   Deadband     = 0.02;
+    constexpr double   CutRatio     = 1.6;
+    constexpr double   NearShare    = 0.02;
+    constexpr double   FarShare     = 0.98;
+
+    DistanceFollower& f = m_follow;
+    f.measurements += 1u;
+
+    m_weighted.clear();
+    double total = 0.0;
+
+    float blockTexels = std::max(1.0f, float(m_depthWidth / GridWidth) * float(m_depthHeight / GridHeight));
+
+    for (uint32_t y = 0; y < GridHeight; y++) {
+      for (uint32_t x = 0; x < GridWidth; x++) {
+        const Block& b = blocks[y * GridWidth + x];
+
+        if (!b.validCount || !(b.maxNearness > 0.0f)
+         || !std::isfinite(b.meanNearness) || !(b.meanNearness > 0.0f))
+          continue;
+
+        float u = (float(x) + 0.5f - 0.5f * float(GridWidth))  / (0.5f * float(GridWidth));
+        float v = (float(y) + 0.5f - 0.5f * float(GridHeight)) / (0.5f * float(GridHeight));
+        float w = (1.0f - 0.5f * u * u) * (1.0f - 0.5f * v * v);
+
+        // A block that is partly sky votes with the share of it that is
+        // scene: texels at the cleared depth are no surface
+        w *= std::min(float(b.validCount) / blockTexels, 1.0f);
+
+        m_weighted.push_back({ b.meanNearness, w });
+        total += double(w);
+      }
+    }
+
+    f.samples = uint32_t(m_weighted.size());
+
+    if (m_weighted.size() < MinBlocks || !(total > 0.0)) {
+      // Too little scene depth to say where the plane belongs: hold
+      f.held += 1u;
+      return;
+    }
+
+    // Nearest first
+    std::sort(m_weighted.begin(), m_weighted.end(),
+      [] (const WeightedSample& a, const WeightedSample& b) { return a.q > b.q; });
+
+    auto nearestShare = [this, total] (double share) {
+      double want = share * total;
+      double cum = 0.0;
+
+      for (const auto& s : m_weighted) {
+        cum += double(s.w);
+
+        if (cum >= want)
+          return s.q;
+      }
+
+      return m_weighted.back().q;
+    };
+
+    double planeShare = 1.0 - double(std::clamp(m_params.percentile, 1.0f, 99.0f)) / 100.0;
+
+    float qPlane = nearestShare(planeShare);
+    m_nearQ = nearestShare(NearShare);
+    m_farQ  = nearestShare(FarShare);
+
+    if (m_rule == DxvkStereoPlaneRule::Thirds) {
+      // The depth placement guideline: the plane goes through the scene,
+      // one third of its depth in front of the screen and two thirds
+      // behind, the depth taken between the 5th and the 95th percentile.
+      // The split is made in nearness, which disparity is linear in, so
+      // the 1 : 2 holds on the screen whatever the scene's depth (in
+      // distance it holds only for a compact subject).
+      constexpr double ThirdsNear = 0.05;
+      constexpr double ThirdsFar  = 0.95;
+
+      m_nearQ = nearestShare(ThirdsNear);
+      m_farQ  = nearestShare(ThirdsFar);
+      qPlane  = (2.0f * m_nearQ + m_farQ) / 3.0f;
+    }
+    f.share = float(m_weighted.size()) / float(BlockCount);
+
+    if (!(qPlane > 0.0f)) {
+      f.held += 1u;
+      return;
+    }
+
+    // Diagnostic, DXVK_STEREO_DEPTH_DUMP=<file>: the statistic's input,
+    // one line per block, rewritten every 16th measurement
+    { static const std::string dumpPath = env::getEnvVar("DXVK_STEREO_DEPTH_DUMP");
+
+      if (unlikely(!dumpPath.empty()) && !(f.measurements % 16u)) {
+        std::ofstream file(dumpPath, std::ios::trunc);
+        file << "plane " << qPlane << " near " << m_nearQ << " far " << m_farQ
+             << " grid " << GridWidth << " " << GridHeight
+             << " depth " << m_depthWidth << " " << m_depthHeight << "\n";
+
+        for (uint32_t i = 0; i < BlockCount; i++) {
+          const Block& b = blocks[i];
+          file << b.meanNearness << " " << b.maxNearness << " " << b.validCount << "\n";
+        }
+      }
+    }
+
+    float distance = 1.0f / qPlane;
+
+    f.hist[f.histCount % 3u] = distance;
+    f.histCount += 1u;
+
+    uint32_t n = std::min(f.histCount, 3u);
+    float sorted[3] = { f.hist[0], f.hist[1], f.hist[2] };
+    std::sort(sorted, sorted + n);
+    double median = double(sorted[n / 2u]);
+
+    if (!f.have) {
+      // The first measurement of a stream places the plane
+      f.have = true;
+      f.x = f.target = median;
+      f.v = 0.0;
+      f.fast = false;
+      return;
+    }
+
+    double ratio = median / f.target;
+    bool cut = ratio < 1.0 / CutRatio || ratio > CutRatio;
+
+    if (std::abs(ratio - 1.0) > Deadband) {
+      f.target = median;
+
+      if (cut) {
+        f.cuts += 1u;
+        f.fast = true;
+        f.fastElapsed = 0.0f;
+      }
+    }
+  }
+
+
+  bool DxvkStereoAutoConv::stepStereographer(
+          uint64_t              nowNs,
+          float&                planeNearness) {
+    DistanceFollower& f = m_follow;
+
+    if (!f.have) {
+      f.lastNs = nowNs;
+      planeNearness = 0.0f;
+      return false;
+    }
+
+    float dt = f.lastNs && nowNs > f.lastNs ? float(double(nowNs - f.lastNs) * 1.0e-9) : 0.0f;
+    f.lastNs = nowNs;
+    dt = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.25f) : 0.0f;
+
+    // The presenter's follower: an exact critically damped spring (no
+    // overshoot from rest), the short time constant after a cut until
+    // within 1 % of the target or for one second at the most.
+    double tau = f.fast
+      ? (m_filterParams.tau_cut_s > 0.0f ? double(m_filterParams.tau_cut_s) : 0.3)
+      : (m_filterParams.tau_s     > 0.0f ? double(m_filterParams.tau_s)     : 1.5);
+
+    double w  = 1.0 / tau;
+    double y0 = f.x - f.target;
+    double k  = f.v + w * y0;
+    double e  = std::exp(-w * double(dt));
+
+    f.x = f.target + (y0 + k * double(dt)) * e;
+    f.v = (f.v - w * k * double(dt)) * e;
+
+    if (f.fast) {
+      f.fastElapsed += dt;
+
+      if (std::abs(f.x - f.target) < 0.01 * std::abs(f.target) || f.fastElapsed > 1.0f) {
+        f.fast = false;
+        f.v = 0.0;
+      }
+    }
+
+    planeNearness = f.x > 0.0 ? float(1.0 / f.x) : 0.0f;
+    return planeNearness > 0.0f;
   }
 
 
@@ -516,6 +721,25 @@ namespace dxvk {
     stats.depthHeight   = m_depthHeight;
     stats.measurements  = m_filter.measurements;
     stats.held          = m_filter.held;
+
+    if (m_rule != DxvkStereoPlaneRule::Subject) {
+      locked = stepStereographer(now, plane);
+
+      // h is for the log only here: where the plane sits in the frame's range
+      float range = m_rangeMax - m_rangeMin;
+
+      stats.h             = range > 0.0f ? std::clamp((plane - m_rangeMin) / range, 0.0f, 1.0f) : 0.0f;
+      stats.confidence    = m_follow.share;
+      stats.cuts          = m_follow.cuts;
+      stats.samples       = m_follow.samples;
+      stats.fast          = m_follow.fast;
+      stats.locked        = locked;
+      stats.planeNearness = plane;
+      stats.nearNearness  = m_nearQ;
+      stats.farNearness   = m_farQ;
+      stats.measurements  = m_follow.measurements;
+      stats.held          = m_follow.held;
+    }
 
     mode = m_mode;
 

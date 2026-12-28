@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include "d3d11_cmdlist.h"
 #include "d3d11_context_imm.h"
 #include "d3d11_stereo_cbscan.h"
@@ -448,10 +451,28 @@ namespace dxvk {
 
     if (profile < 0) {
       pBuffer->SetStereoEyeCopiesValid(false);
+      TagStereoObject(pBuffer, pData, Size);
       return;
     }
 
+    pBuffer->ClearStereoObjectTag();
+
+    // Unity per-frame buffer: the camera's view matrix at +144
+    if (Size == 368u && std::strstr(stereoViewCbProfileName(profile), "UnityPerFrame")) {
+      std::memcpy(m_stereoViewMatrix, reinterpret_cast<const char*>(pData) + 144u, sizeof(m_stereoViewMatrix));
+      m_stereoViewValid = true;
+    }
+
     m_stereoCbMatched++;
+
+    if (unlikely(m_stereoLayerLog)) {
+      D3D11StereoViewCbCamera camera;
+
+      if (stereoViewCbLastCamera(camera) && camera.serial != m_stereoLayerCamera) {
+        m_stereoLayerCamera = camera.serial;
+        StereoLayerEvent(str::format("camera(p00 ", camera.p00, " p22 ", camera.p22, " p32 ", camera.p32, ")"));
+      }
+    }
 
     // Stereo parameters as pushed to the shaders for the next draws, so the
     // patched matrices and the clip-space shift describe the same eyes.
@@ -483,6 +504,15 @@ namespace dxvk {
 
     pBuffer->SetStereoEyeCopiesValid(ok, stereoViewCbProfileShears(profile));
 
+    // The plane the copies were sheared about, for the shift stage to
+    // bring the offset back to the depth value each vertex submits
+    { D3D11StereoViewCbCamera camera;
+      D3D11StereoViewCbEye eye = { params.sepL, params.sepY, params.mode, params.convergence, params.dc };
+
+      pBuffer->SetStereoEyeCopiesPlane(stereoViewCbLastCamera(camera)
+        ? stereoViewCbPlane(camera.p32, eye) : 0.0f);
+    }
+
     // First patch of each profile, then a running count every 4096 patches
     static std::array<uint32_t, 8> counts = { };
     uint32_t n = ++counts[std::min<uint32_t>(uint32_t(profile), counts.size() - 1u)];
@@ -492,6 +522,106 @@ namespace dxvk {
         ", ", Size, " bytes, #", n, ", sepL ", params.sepL, ", sepR ", params.sepR, ", sepY ", params.sepY,
         ", mode ", params.mode, ", convergence ", params.convergence, ", ok ", ok ? 1 : 0, ")"));
     }
+  }
+
+
+  void D3D11ImmediateContext::TagStereoObject(
+          D3D11Buffer*                pBuffer,
+    const void*                       pData,
+          uint32_t                    Size) {
+    pBuffer->ClearStereoObjectTag();
+
+    if (!m_stereoViewValid || Size < 64u
+     || !m_parent->GetOptions()->stereoCameraCentred)
+      return;
+
+    // An affine object-to-world matrix M at the start, as the engine's
+    // per-object buffer has it (column vectors: element [c * 4 + r],
+    // bottom row at 3, 7, 11, 15). Whether it is one is settled by what
+    // follows: its origin at the camera position to rounding, and its
+    // rotation staying put in the world while the camera turns.
+    float m[16], w[16];
+    std::memcpy(m, pData, sizeof(m));
+
+    D3D11StereoObjectTag tag;
+    tag.seen = true;
+    std::memcpy(tag.raw, m, sizeof(m));
+
+    constexpr float Eps = std::numeric_limits<float>::epsilon();
+
+    // For the log: is the next matrix its inverse?
+    if (Size >= 128u) {
+      std::memcpy(w, reinterpret_cast<const char*>(pData) + 64u, sizeof(w));
+      tag.inverseError = 0.0f;
+
+      for (uint32_t r = 0; r < 3u; r++) {
+        for (uint32_t c = 0; c < 4u; c++) {
+          float sum = 0.0f, mag = 0.0f;
+
+          for (uint32_t k = 0; k < 4u; k++) {
+            float t = m[k * 4u + r] * w[c * 4u + k];
+            sum += t;
+            mag += std::abs(t);
+          }
+
+          tag.inverseError = std::max(tag.inverseError,
+            std::abs(sum - (r == c ? 1.0f : 0.0f)) / (Eps * std::max(mag, 1.0f)));
+        }
+      }
+    }
+
+    if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f) {
+      pBuffer->SetStereoObjectTag(tag);
+      return;
+    }
+
+    const float* v = m_stereoViewMatrix;
+    tag.valid = true;
+    tag.atEye = true;
+
+    // Object-to-view translation: where the object's origin is in the
+    // camera's space. Zero, to the rounding of its own sum, = at the eye.
+    for (uint32_t r = 0; r < 3u; r++) {
+      float sum = v[12u + r], mag = std::abs(v[12u + r]);
+
+      for (uint32_t c = 0; c < 3u; c++) {
+        float t = v[c * 4u + r] * m[12u + c];
+        sum += t;
+        mag += std::abs(t);
+      }
+
+      float tol = 16.0f * Eps * mag;
+      tag.tV[r] = sum;
+      tag.tOv = std::max(tag.tOv, std::abs(sum));
+      tag.tol = std::max(tag.tol, tol);
+      tag.atEye &= std::abs(sum) <= tol;
+    }
+
+    // For the log: the camera's position in the world, -R^T t
+    for (uint32_t c = 0; c < 3u; c++) {
+      for (uint32_t r = 0; r < 3u; r++)
+        tag.cam[c] -= v[c * 4u + r] * v[12u + r];
+    }
+
+    float scale = 0.0f;
+
+    for (uint32_t c = 0; c < 3u; c++)
+      scale = std::max(scale, std::sqrt(m[c * 4u] * m[c * 4u] + m[c * 4u + 1u] * m[c * 4u + 1u] + m[c * 4u + 2u] * m[c * 4u + 2u]));
+
+    if (!(scale > 0.0f)) {
+      tag.valid = false;
+      pBuffer->SetStereoObjectTag(tag);
+      return;
+    }
+
+    for (uint32_t c = 0; c < 3u; c++) {
+      for (uint32_t r = 0; r < 3u; r++) {
+        tag.rM[c * 3u + r] = m[c * 4u + r] / scale;
+        tag.rV[c * 3u + r] = v[c * 4u + r];
+      }
+    }
+
+    pBuffer->SetStereoObjectTag(tag);
   }
 
 
@@ -1175,10 +1305,12 @@ namespace dxvk {
 
   void D3D11ImmediateContext::SetStereoPlane(
           float                       Dc,
-          uint32_t                    Mode) {
+          uint32_t                    Mode,
+          float                       BackRatio) {
     // Record-time copy for the per-eye geometry replay, see SetStereoParams
     m_stereoParams.dc = Dc;
     m_stereoParams.mode = Mode;
+    m_stereoParams.backRatio = BackRatio;
 
     EmitCs([
       cPushData = m_stereoParams

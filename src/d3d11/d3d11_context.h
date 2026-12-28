@@ -108,6 +108,8 @@ namespace dxvk {
     DxvkBufferSlice                   restore;
     /// The copies shear clip space (see stereoViewCbProfileShears)
     bool                              shear = true;
+    /// Depth (w) of the plane the copies were sheared about, 0 = unknown
+    float                             plane = 0.0f;
   };
 
   /**
@@ -165,12 +167,25 @@ namespace dxvk {
     /// Layered replay: the attachments stay bound (two-layer views) and
     /// the eye is routed through bit 1 of the shift stage's push dword
     bool                              layered = false;
+    /// Diagnostic: leave the draw out
+    bool                              diagSkip = false;
+    /// Diagnostic: log what bind() pushes for this draw
+    bool                              diagLog = false;
     /// Push dword value of the shift stage to restore after a replay
     uint32_t                          restoreStageData = 1u;
     /// Whether the shift stage reads a substituted view buffer, in which
     /// case its matrices already carry the eye offset and the clip-space
     /// shift is turned off for the replay
     bool                              cbShiftStage = false;
+    /// Depth (w) of the plane that view buffer was sheared about. Above
+    /// zero, the shift stage adds what is missing to the offset the
+    /// vertex's own depth value asks for (d3d11.stereoViewCbFollowDepth)
+    float                             cbPlane = 0.0f;
+    /// Background draw (d3d11.stereoBackgroundBehind)
+    bool                              background = false;
+    /// Draw whose submitted depth is pinned to the far value
+    /// (d3d11.stereoFarPinnedAtInfinity)
+    bool                              infinity = false;
 
     /**
      * \brief Binds per-eye views
@@ -1030,6 +1045,92 @@ namespace dxvk {
     DxvkImage*                  m_sceneDepthChallenger = nullptr;
     uint32_t                    m_sceneDepthChallengerFrames = 0u;
 
+    // Diagnostic, DXVK_STEREO_LAYER_LOG=1: the order of depth clears,
+    // camera uploads and draws of one frame, logged every few seconds.
+    // It shows whether a frame is drawn by more than one camera.
+    bool                        m_stereoLayerLog = false;
+    std::string                 m_stereoLayerLine;
+    uint32_t                    m_stereoLayerDraws[5] = { };
+    // Layer of the frame: the number of scene depth clears so far that
+    // had depth-tested draws before them
+    uint32_t                    m_stereoLayer = 0u;
+    uint32_t                    m_stereoLayerDrawsSince = 0u;
+    int32_t                     m_stereoLayerMuted = -1;
+    // Draws of the frame by eye-offset path: clip-space shift, view
+    // buffer corrected to the depth value, view buffer alone, and of
+    // all those the background draws
+    uint32_t                    m_stereoLayerPaths[6] = { };
+
+    // The draw being recorded is a background draw: depth-tested, not
+    // writing, into the scene depth while nothing has written to it
+    // since the clear that started its last pass of the frame
+    bool                        m_stereoDrawBackground = false;
+    // The draw being recorded is an overlay draw: depth-tested, not
+    // writing, in a pass over a depth buffer that nothing writes to,
+    // issued after the scene depth was drawn
+    bool                        m_stereoDrawOverlay = false;
+    // The picked scene depth was drawn into this frame already
+    bool                        m_stereoPickDrawn = false;
+    // The draw being recorded submits the far depth value for every
+    // pixel: its viewport's depth range is the scene depth's clear value
+    bool                        m_stereoDrawInfinity = false;
+    // The draw being recorded is in the scene pass with the depth test
+    // passing always and no depth write: 1 = its colour is masked by what
+    // the scene left (destination alpha, or it reads a depth texture),
+    // 2 = nothing masks it; 0 = not such a draw
+    uint32_t                    m_stereoDrawUntested = 0u;
+    // Layer log: one frame in 240 prints every non-writing draw of a
+    // tracked depth buffer with its state and the eye offset path
+    bool                        m_stereoLayerDetail = false;
+    std::string                 m_stereoLayerNote;
+    // Diagnostic, DXVK_STEREO_LAYER_MUTE=clip: additive, depth-tested,
+    // non-writing scene draws without stencil take the clip shift
+    // instead of their sheared view buffer
+    bool                        m_stereoDiagClipDraw = false;
+
+    // Meshes seen with their origin at the camera position, by vertex
+    // shader and vertex buffer: the matrices of the first sight, and what
+    // the camera's turning has shown since (0 = nothing yet, 1 = fixed in
+    // the world: a sky, 2 = fixed in the view)
+    struct StereoCentredMesh {
+      const void* vs      = nullptr;
+      const void* vb      = nullptr;
+      float       refM[9] = { };
+      float       refV[9] = { };
+      uint32_t    state   = 0u;
+    };
+
+    std::array<StereoCentredMesh, 16>  m_stereoCentred = { };
+    uint32_t                           m_stereoCentredCount = 0u;
+
+    bool StereoCentredIsSky(
+      const D3D11StereoObjectTag&       Tag,
+            float*                      Deltas);
+    // Diagnostic, DXVK_STEREO_LAYER_MUTE=bits: once the frame holds its
+    // full set of eye-offset draws, step n draws every such draw whose
+    // index in the frame has bit n set without an eye offset
+    uint32_t                    m_stereoGeoIndex = 0u;
+    uint32_t                    m_stereoGeoCount = 0u;
+    int32_t                     m_stereoDiagBit = -1;
+    int32_t                     m_stereoDiagVsStep = -1;
+    int32_t                     m_stereoDiagBitStep = -2;
+    uint64_t                    m_stereoDiagBitStart = 0u;
+    uint32_t                    m_stereoLayerLastKind = ~0u;
+    // Diagnostic, DXVK_STEREO_LAYER_MUTE=funcs: non-writing draws of the
+    // scene pass with this depth function are treated as background
+    // draws, and no other draw is; -1 = off
+    int32_t                     m_stereoDiagFunc = -1;
+    // Diagnostic, DXVK_STEREO_LAYER_MUTE=runs (with the layer log): the
+    // n-th run of non-writing draws of the frame is drawn without an eye
+    // offset; -1 = off
+    int32_t                     m_stereoDiagRun = -1;
+    int32_t                     m_stereoLayerRun = -1;
+    uint32_t                    m_stereoLayerFrame = 0u;
+    uint32_t                    m_stereoLayerCamera = 0u;
+
+    void StereoLayerEvent(
+      const std::string&                      Event);
+
     DxvkCsChunkRef AllocCsChunk();
     
     DxvkBufferSlice AllocStagingBuffer(
@@ -1103,8 +1204,111 @@ namespace dxvk {
      * default depth-stencil state) increments the bound texture's
      * counters, with the depth function as Z convention evidence.
      */
+    /**
+     * \brief Whether the scene masks the colour of the current draw
+     *
+     * True when the blend state weighs the draw's colour with the
+     * destination alpha, or when the pixel shader has a depth texture
+     * bound: both are masks only the scene pass before it can have made.
+     */
+    bool StereoDrawMaskedByScene(std::string* what) {
+      bool masked = false;
+      auto cbState = m_state.om.cbState.ptr();
+
+      if (cbState) {
+        const auto& rt = cbState->Desc().RenderTarget[0];
+
+        auto usesDstAlpha = [] (D3D11_BLEND f) {
+          return f == D3D11_BLEND_DEST_ALPHA
+              || f == D3D11_BLEND_INV_DEST_ALPHA
+              || f == D3D11_BLEND_SRC_ALPHA_SAT;
+        };
+
+        if (rt.BlendEnable && (usesDstAlpha(rt.SrcBlend) || usesDstAlpha(rt.DestBlend)))
+          masked = true;
+
+        if (what) {
+          *what = str::format("blend ", rt.BlendEnable ? 1 : 0,
+            " c ", uint32_t(rt.SrcBlend), "/", uint32_t(rt.DestBlend), "/", uint32_t(rt.BlendOp),
+            " a ", uint32_t(rt.SrcBlendAlpha), "/", uint32_t(rt.DestBlendAlpha), "/", uint32_t(rt.BlendOpAlpha),
+            " mask ", uint32_t(rt.RenderTargetWriteMask));
+        }
+      } else if (what) {
+        *what = "blend default";
+      }
+
+      const auto& srvs = m_state.srv[D3D11ShaderType::ePixel];
+
+      for (uint32_t i = 0; i < srvs.maxCount; i++) {
+        auto view = srvs.views[i].ptr();
+
+        if (!view)
+          continue;
+
+        bool depth = view->GetViewInfo().BindFlags & D3D11_BIND_DEPTH_STENCIL;
+        masked |= depth;
+
+        if (what) {
+          D3D11_SHADER_RESOURCE_VIEW_DESC1 desc = { };
+          view->GetDesc1(&desc);
+          *what += str::format(" srv", i, ":f", uint32_t(desc.Format),
+            "/b", view->GetViewInfo().BindFlags, depth ? "(depth)" : "");
+        }
+      }
+
+      return masked;
+    }
+
     void TrackSceneDepthDraw() {
       if constexpr (!IsDeferred) {
+        m_stereoDrawBackground = false;
+        m_stereoDrawOverlay = false;
+        m_stereoDrawInfinity = false;
+        m_stereoDrawUntested = 0u;
+
+        if (unlikely(m_stereoLayerDetail))
+          m_stereoLayerNote.clear();
+
+        m_stereoDiagClipDraw = false;
+
+        if (unlikely(m_stereoLayerLog)) {
+          auto dsState = m_state.om.dsState.ptr();
+          bool tracked = m_sceneDepth.current >= 0
+            && m_state.om.dsv.ptr() == m_sceneDepth.currentDsv;
+          bool tested = !dsState || dsState->Desc().DepthEnable;
+          bool writes = !dsState || dsState->Desc().DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO;
+          auto cbState = m_state.om.cbState.ptr();
+          bool blend = cbState && cbState->Desc().RenderTarget[0].BlendEnable;
+          uint32_t kind = tracked ? (tested ? (writes ? 0u : 3u) : 1u) : 2u;
+
+          // A new run of draws of another kind: the line keeps their order
+          if (kind != m_stereoLayerLastKind) {
+            std::string what;
+
+            if (kind == 3u && dsState) {
+              // State that decides the depth a non-writing run submits
+              const D3D11_VIEWPORT& vp = m_state.rs.viewports[0];
+              auto rsState = m_state.rs.state.ptr();
+
+              m_stereoLayerRun += 1;
+
+              what = str::format("run", m_stereoLayerRun, " func", uint32_t(dsState->Desc().DepthFunc),
+                " stencil ", dsState->Desc().StencilEnable ? 1 : 0,
+                "/", uint32_t(dsState->Desc().FrontFace.StencilFunc), "/", m_state.om.stencilRef,
+                " range ", vp.MinDepth, "..", vp.MaxDepth,
+                rsState ? str::format(" bias ", rsState->Desc().DepthBias,
+                  "/", rsState->Desc().SlopeScaledDepthBias,
+                  " clip ", rsState->Desc().DepthClipEnable ? 1 : 0) : std::string());
+            }
+
+            StereoLayerEvent(what);
+            m_stereoLayerLastKind = kind;
+          }
+
+          m_stereoLayerDraws[kind] += 1u;
+          m_stereoLayerDraws[4] += tracked && tested && !writes && blend ? 1u : 0u;
+        }
+
         if (likely(m_sceneDepth.current < 0))
           return;
 
@@ -1113,6 +1317,93 @@ namespace dxvk {
 
         auto& entry = m_sceneDepth.entries[m_sceneDepth.current];
         auto dsState = m_state.om.dsState.ptr();
+
+        if (!dsState || dsState->Desc().DepthEnable) {
+          m_stereoLayerDrawsSince += 1u;
+
+          // A draw that tests but does not write, while the depth buffer
+          // is still as its clear left it, is covered by everything drawn
+          // after it. Only in the last pass over the scene depth of the
+          // frame, which is the one whose depth the estimator measures.
+          bool isPick = entry.image.ptr() == m_sceneDepthPick.image.ptr();
+
+          // A viewport whose depth range is one value, the one the depth
+          // buffer is cleared to, submits the far plane for every pixel
+          // whatever the vertices say: the game declares the draw
+          // infinitely far (a sky drawn as a small shell round the camera)
+          if (m_state.rs.numViewports != 0u && entry.clearSeen) {
+            const D3D11_VIEWPORT& vp = m_state.rs.viewports[0];
+
+            m_stereoDrawInfinity = vp.MinDepth == vp.MaxDepth
+              && vp.MinDepth == entry.clearValue;
+          }
+
+          if (!dsState || dsState->Desc().DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO) {
+            entry.writtenSinceClear = true;
+            entry.writes += 1u;
+          } else if (isPick) {
+            m_stereoDrawBackground = !entry.writtenSinceClear
+              && entry.clears != 0u
+              && entry.clears == entry.clearsPrev;
+
+            // The depth test passes always and nothing is written: the
+            // depth buffer does not place this draw. What hides it behind
+            // the scene, if anything, is a mask the scene produced.
+            if (dsState->Desc().DepthFunc == D3D11_COMPARISON_ALWAYS) {
+              m_stereoDrawUntested = StereoDrawMaskedByScene(nullptr) ? 1u : 2u;
+            }
+          } else if (m_sceneDepthPick.image != nullptr
+                  && entry.clears != 0u
+                  && !entry.writes
+                  && !entry.writesPrev) {
+            // A pass over a depth buffer that nothing writes to: its depth
+            // test compares with the clear value alone, so it orders
+            // nothing. Before the scene it is a background, after the
+            // scene an overlay.
+            m_stereoDrawBackground = !m_stereoPickDrawn;
+            m_stereoDrawOverlay = m_stereoPickDrawn;
+          }
+
+          if (unlikely(m_stereoLayerDetail) && dsState
+           && dsState->Desc().DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO) {
+            std::string what;
+            bool masked = StereoDrawMaskedByScene(&what);
+            const D3D11_VIEWPORT& vp = m_state.rs.viewports[0];
+
+            m_stereoLayerNote = str::format("run", m_stereoLayerRun, isPick ? " scene" : " other",
+              " func", uint32_t(dsState->Desc().DepthFunc),
+              " stencil ", dsState->Desc().StencilEnable ? 1 : 0,
+              "/", uint32_t(dsState->Desc().FrontFace.StencilFunc), "/", m_state.om.stencilRef,
+              " range ", vp.MinDepth, "..", vp.MaxDepth, " ", what, masked ? " [mask]" : "");
+          }
+
+          if (unlikely(m_stereoLayerLog) && isPick && dsState
+           && dsState->Desc().DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO
+           && dsState->Desc().DepthFunc != D3D11_COMPARISON_ALWAYS
+           && !dsState->Desc().StencilEnable) {
+            auto cb = m_state.om.cbState.ptr();
+
+            m_stereoDiagClipDraw = cb
+              && cb->Desc().RenderTarget[0].BlendEnable
+              && cb->Desc().RenderTarget[0].SrcBlend == D3D11_BLEND_ONE
+              && cb->Desc().RenderTarget[0].DestBlend == D3D11_BLEND_ONE;
+          }
+
+          if (unlikely(m_stereoDiagRun >= 0)) {
+            m_stereoDrawOverlay = dsState
+              && dsState->Desc().DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO
+              && m_stereoLayerRun == m_stereoDiagRun;
+          }
+
+          if (unlikely(m_stereoDiagFunc >= 0)) {
+            m_stereoDrawOverlay = false;
+            m_stereoDrawBackground = isPick && dsState
+              && dsState->Desc().DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO
+              && int32_t(dsState->Desc().DepthFunc) == m_stereoDiagFunc;
+          }
+
+          m_stereoPickDrawn |= isPick;
+        }
 
         if (!dsState) {
           // Default state: depth enabled, LESS
@@ -1741,6 +2032,10 @@ namespace dxvk {
 
       if (!GetStereoDrawReplayState(state, ElementCount))
         return false;
+
+      // Diagnostic (DXVK_STEREO_LAYER_MUTE=vs): the draw is left out
+      if (unlikely(state.diagSkip))
+        return true;
 
       EmitStereoReplay(std::move(state), std::move(command));
       return true;

@@ -59,6 +59,28 @@ namespace dxvk {
           bool                        screenScan = false);
 
   /**
+   * \brief Projection terms of the last camera a view buffer carried
+   *
+   * Row-vector projection P: p00 = P[0][0], p11 = P[1][1], p22 = P[2][2],
+   * p32 = P[3][2] (the term a reverse-Z depth value scales with, the near
+   * plane of an infinite projection). \c serial counts the cameras seen.
+   */
+  struct D3D11StereoViewCbCamera {
+    double   p00    = 0.0;
+    double   p11    = 0.0;
+    double   p22    = 0.0;
+    double   p32    = 0.0;
+    uint32_t serial = 0u;
+  };
+
+  /**
+   * \brief Reads the last recorded camera
+   * \returns \c false when no camera has been recorded yet
+   */
+  bool stereoViewCbLastCamera(
+          D3D11StereoViewCbCamera&    camera);
+
+  /**
    * \brief Enables the screen-space matrix profile
    *
    * Matrices built as an Unreal view's ScreenToTranslatedWorld times an
@@ -142,5 +164,17 @@ namespace dxvk {
     const D3D11StereoViewCbEye&       eye,
     const D3D11StereoViewCbEye&       prev,
           void*                       pDst);
+
+  /**
+   * \brief Depth (w) of the screen plane a patch shears a camera about
+   *
+   * \param [in] p32 The camera's projection term P[3][2]
+   * \param [in] eye Stereo parameters of the patch
+   * \returns The plane's w; 0 when the plane is not given as a reverse-Z
+   *    depth value (the patch then uses the explicit convergence)
+   */
+  float stereoViewCbPlane(
+          double                      p32,
+    const D3D11StereoViewCbEye&       eye);
 
 }

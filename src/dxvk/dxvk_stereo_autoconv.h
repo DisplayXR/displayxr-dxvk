@@ -56,6 +56,29 @@ namespace dxvk {
 
 
   /**
+   * \brief Which statistic of the scene depth the screen plane follows
+   */
+  enum class DxvkStereoPlaneRule : uint32_t {
+    /// The plane at a centre-weighted percentile of nearness (the 78th by
+    /// default: about a fifth of the picture in front of the screen, the
+    /// rest behind), followed as a distance. The rule the DXR Play
+    /// presenter applies to an engine's own eye pair.
+    Stereographer = 0u,
+    /// The runtime's rule for converted video (u_lift_autoconv): the mean
+    /// of a nearness percentile and the dominant clump, followed in the
+    /// frame's normalised depth range.
+    Subject       = 1u,
+    /// The plane through the scene: one third of the scene's disparity
+    /// range in front of the screen, two thirds behind. The scene's ends
+    /// are the centre-weighted 5th and 95th percentile of nearness; the
+    /// plane's nearness is (2 * near + far) / 3. Followed like the
+    /// stereographer rule. The depth placement guideline of the runtime
+    /// (docs/guides/depth-and-convergence.md, sections 2 and 5).
+    Thirds        = 2u,
+  };
+
+
+  /**
    * \brief Depth-driven auto-convergence (M3-AUTOCONV-DESIGN §4)
    *
    * GPU side: at most every \c period (default 125 ms) \c sample reduces
@@ -161,6 +184,13 @@ namespace dxvk {
     }
 
     /**
+     * \brief Selects the plane rule. Set before the first \c poll.
+     */
+    void setPlaneRule(DxvkStereoPlaneRule rule) {
+      m_rule = rule;
+    }
+
+    /**
      * \brief Resets the temporal state (e.g. on a mode change)
      */
     void reset();
@@ -234,6 +264,44 @@ namespace dxvk {
     uint32_t                          m_depthWidth    = 0u;
     uint32_t                          m_depthHeight   = 0u;
     uint64_t                          m_lastMeasureNs = 0u;
+
+    // Stereographer rule (poll-thread state). The followed quantity is the
+    // plane's distance in units of 1 / nearness, so a change of the frame's
+    // depth range does not move the plane by itself.
+    struct WeightedSample {
+      float q;
+      float w;
+    };
+
+    struct DistanceFollower {
+      bool      have        = false;
+      double    x           = 0.0;
+      double    v           = 0.0;
+      double    target      = 0.0;
+      bool      fast        = false;
+      float     fastElapsed = 0.0f;
+      uint64_t  lastNs      = 0u;
+      float     hist[3]     = { };
+      uint32_t  histCount   = 0u;
+      uint32_t  cuts        = 0u;
+      uint32_t  measurements = 0u;
+      uint32_t  held        = 0u;
+      float     share       = 0.0f;
+      uint32_t  samples     = 0u;
+    };
+
+    DxvkStereoPlaneRule               m_rule          = DxvkStereoPlaneRule::Stereographer;
+    std::vector<WeightedSample>       m_weighted;
+    DistanceFollower                  m_follow;
+    float                             m_nearQ         = 0.0f;
+    float                             m_farQ          = 0.0f;
+
+    void measureStereographer(
+      const Block*                blocks);
+
+    bool stepStereographer(
+            uint64_t              nowNs,
+            float&                planeNearness);
 
     void createPipeline();
 

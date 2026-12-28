@@ -99,6 +99,12 @@ namespace dxvk {
     this->stereoXrViewScale     = config.getOption<bool>("d3d11.stereoXrViewScale", true);
     this->stereoAuto2D          = config.getOption<bool>("d3d11.stereoAuto2D", true);
     this->stereoViewCb          = config.getOption<bool>("d3d11.stereoViewCb", false);
+    this->stereoViewCbFollowDepth = config.getOption<bool>("d3d11.stereoViewCbFollowDepth", true);
+    this->stereoBackgroundBehind  = config.getOption<bool>("d3d11.stereoBackgroundBehind", true);
+    this->stereoOverlayPasses     = config.getOption<bool>("d3d11.stereoOverlayPasses", true);
+    this->stereoFarPinnedAtInfinity = config.getOption<bool>("d3d11.stereoFarPinnedAtInfinity", true);
+    this->stereoUntestedSceneDraws = config.getOption<bool>("d3d11.stereoUntestedSceneDraws", false);
+    this->stereoCameraCentred     = config.getOption<bool>("d3d11.stereoCameraCentred", true);
     this->stereoViewCbScreen    = config.getOption<bool>("d3d11.stereoViewCbScreen", true);
     this->stereoViewCbScreenSpot = config.getOption<bool>("d3d11.stereoViewCbScreenSpot", true);
     this->stereoViewCbStructure = config.getOption<bool>("d3d11.stereoViewCbStructure", false);
@@ -137,11 +143,30 @@ namespace dxvk {
     // M3: depth-driven auto-convergence + disparity ceiling (§6, §6b)
     this->stereoAutoConvergence       = config.getOption<bool>("d3d11.stereoAutoConvergence", true);
     this->stereoAutoConvFallback      = config.getOption<float>("d3d11.stereoAutoConvFallback", 2.0f);
-    this->stereoAutoConvPercentile    = config.getOption<float>("d3d11.stereoAutoConvPercentile", 80.0f);
+    std::string stereoAutoConvRule = str::tolower(
+      config.getOption<std::string>("d3d11.stereoAutoConvRule", "thirds"));
+
+    // An unset string option reads as empty, whatever the fallback says
+    if (stereoAutoConvRule.empty())
+      stereoAutoConvRule = "thirds";
+
+    this->stereoAutoConvSubject = stereoAutoConvRule == "subject";
+    this->stereoAutoConvThirds  = stereoAutoConvRule == "thirds";
+
+    if (!this->stereoAutoConvSubject && !this->stereoAutoConvThirds && stereoAutoConvRule != "stereographer")
+      Logger::warn(str::format("Unknown value for d3d11.stereoAutoConvRule option: ", stereoAutoConvRule));
+
+    // Each rule keeps its own defaults: the presenter's for the
+    // stereographer rule, the runtime's u_lift_autoconv ones for subject.
+    const float defaultPercentile = this->stereoAutoConvSubject ? 80.0f : 78.0f;
+    const float defaultTau        = this->stereoAutoConvSubject ? 1.0f  : 1.5f;
+    const float defaultTauCut     = this->stereoAutoConvSubject ? 0.05f : 0.3f;
+
+    this->stereoAutoConvPercentile    = config.getOption<float>("d3d11.stereoAutoConvPercentile", defaultPercentile);
     this->stereoAutoConvBlend         = config.getOption<float>("d3d11.stereoAutoConvBlend", 0.5f);
     this->stereoAutoConvFarExclude    = config.getOption<float>("d3d11.stereoAutoConvFarExclude", 0.15f);
-    this->stereoAutoConvTau           = config.getOption<float>("d3d11.stereoAutoConvTau", 1.0f);
-    this->stereoAutoConvTauCut        = config.getOption<float>("d3d11.stereoAutoConvTauCut", 0.05f);
+    this->stereoAutoConvTau           = config.getOption<float>("d3d11.stereoAutoConvTau", defaultTau);
+    this->stereoAutoConvTauCut        = config.getOption<float>("d3d11.stereoAutoConvTauCut", defaultTauCut);
     this->stereoAutoConvDeadband      = config.getOption<float>("d3d11.stereoAutoConvDeadband", 0.04f);
     this->stereoAutoConvCutJump       = config.getOption<float>("d3d11.stereoAutoConvCutJump", 0.25f);
     this->stereoAutoConvMinConfidence = config.getOption<float>("d3d11.stereoAutoConvMinConfidence", 0.06f);
@@ -163,9 +188,9 @@ namespace dxvk {
     this->stereoAutoConvRateHz        = dxvk::fclamp(this->stereoAutoConvRateHz, 0.5f, 8.0f);
 
     if (!(this->stereoAutoConvTau > 0.0f))
-      this->stereoAutoConvTau = 1.0f;
+      this->stereoAutoConvTau = defaultTau;
     if (!(this->stereoAutoConvTauCut > 0.0f))
-      this->stereoAutoConvTauCut = 0.05f;
+      this->stereoAutoConvTauCut = defaultTauCut;
     if (!(this->stereoAutoConvDeadband >= 0.0f))
       this->stereoAutoConvDeadband = 0.04f;
     if (!(this->stereoAutoConvCutJump > 0.0f))

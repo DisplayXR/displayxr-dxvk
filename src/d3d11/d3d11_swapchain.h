@@ -166,6 +166,16 @@ namespace dxvk {
     std::shared_ptr<DxvkStereoMonoProbe> m_stereoMonoProbe;
     dxr_flat_state            m_stereoFlatState = { };
 
+    // Entering 2D takes StereoFlatReenterFactor times the detector's run
+    // of flat probes within StereoFlatReenterTime of leaving it, and for
+    // a flat verdict at or above StereoFlatClearMax (normalised residual).
+    constexpr static uint32_t StereoFlatReenterFactor = 3u;
+    constexpr static double   StereoFlatClearMax      = 0.25;
+    constexpr static std::chrono::seconds StereoFlatReenterTime = std::chrono::seconds(5);
+
+    bool                      m_stereoFlatLeft = false;
+    dxvk::high_resolution_clock::time_point m_stereoFlatLeaveTime = { };
+
     // Stereo fork (M2 step 3): shift parameters last pushed to the
     // immediate context, and whether they came from the located
     // views (true) or are the option values the context constructor
@@ -212,6 +222,7 @@ namespace dxvk {
     struct StereoPlane {
       float    dc   = 0.0f;
       uint32_t mode = 0u;
+      float    backRatio = 0.0f;
     };
 
     using StereoClock = dxvk::high_resolution_clock;
@@ -232,6 +243,11 @@ namespace dxvk {
     uint32_t                  m_stereoAutoMode   = 0u;
     bool                      m_stereoAutoUsable = false;
     DxvkStereoAutoConvStats   m_stereoAutoStats  = { };
+
+    // Far end of the measured scene over its plane, in nearness (the
+    // 2nd percentile over the plane), followed with the plane's own
+    // time constant; 0 = unknown. Background draws stay behind it.
+    float                     m_stereoBackRatio  = 0.0f;
 
     // §0: no scene depth picked for this long = the fixed tier; also
     // the estimator's stale timeout

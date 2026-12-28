@@ -541,16 +541,35 @@ namespace dxvk {
 
     // Every completed probe counts once, oldest first; never waits.
     while (m_stereoMonoProbe->poll(m)) {
-      bool want2D = dxr_flat_update(&m_stereoFlatState, m.flat, &params) != 0;
+      // Three verdicts: flat, depth, or too little in the picture to
+      // tell, which never asks for a change (the state is held).
+      bool want2D = dxr_flat_update(&m_stereoFlatState, m.verdict, &params) != 0;
 
       if (unlikely(logProbes)) {
-        Logger::info(str::format("D3D11: Stereo automatic 2D probe: flat ", m.flat, " difference ", m.unshifted,
-          " best ", m.best, " at ", m.best_shift, " display_2d ", m_stereoFlatState.display_2d,
+        Logger::info(str::format("D3D11: Stereo automatic 2D probe: ",
+          m.verdict == DXR_FLAT_VERDICT_FLAT ? "flat" : m.verdict == DXR_FLAT_VERDICT_DEPTH ? "depth" : "no verdict",
+          " difference ", m.unshifted, " best ", m.best, " at ", m.best_shift,
+          " normalised ", m.normalised, " texture ", m.texture,
+          " blocks ", m.blocks_mismatched, "/", m.blocks_informative,
+          " display_2d ", m_stereoFlatState.display_2d,
           " sep ", m_stereoParams.sepL, "/", m_stereoParams.sepR, " sepY ", m_stereoParams.sepY));
       }
 
       if (want2D == bool(m_stereoFlatState.display_2d))
         continue;
+
+      // Entering 2D needs a longer run of flat probes when the display
+      // left 2D only a moment ago (a sequence that cuts between flat and
+      // 3D shots does not switch back and forth), or when this probe is
+      // only just flat (identical eyes measure 0).
+      if (want2D && m_stereoFlatState.flat_streak < StereoFlatReenterFactor * params.enter_probes) {
+        bool recent = m_stereoFlatLeft
+          && StereoClock::now() - m_stereoFlatLeaveTime < StereoFlatReenterTime;
+        bool marginal = m.normalised >= StereoFlatClearMax;
+
+        if (recent || marginal)
+          continue;
+      }
 
       // A failed request is retried on the next probe that still wants it
       if (!m_stereoXr->setFlat2D(want2D))
@@ -558,11 +577,17 @@ namespace dxvk {
 
       dxr_flat_commit(&m_stereoFlatState, want2D ? 1 : 0);
 
+      if (!want2D) {
+        m_stereoFlatLeft = true;
+        m_stereoFlatLeaveTime = StereoClock::now();
+      }
+
       // One line per switch, never per frame
       Logger::info(str::format("D3D11: Stereo automatic 2D: ",
         want2D ? "the eyes show a flat picture, display switched to 2D"
                : "the eyes show depth, display switched to 3D",
-        " (difference ", m.unshifted, ", best ", m.best, " at shift ", m.best_shift, " cells)"));
+        " (difference ", m.unshifted, ", best ", m.best, " at shift ", m.best_shift, " cells, normalised ", m.normalised,
+        ", ", m.blocks_mismatched, " of ", m.blocks_informative, " blocks differ)"));
     }
 
     // Only while the session runs: the frames between would be wasted
@@ -592,6 +617,11 @@ namespace dxvk {
       // same meaning; the reduction grid is fixed at GridWidth x
       // GridHeight, d3d11.stereoAutoConvGrid has no counterpart.
       m_stereoAutoConv = std::make_shared<DxvkStereoAutoConv>(m_device);
+      m_stereoAutoConv->setPlaneRule(options->stereoAutoConvSubject
+        ? DxvkStereoPlaneRule::Subject
+        : options->stereoAutoConvThirds
+          ? DxvkStereoPlaneRule::Thirds
+          : DxvkStereoPlaneRule::Stereographer);
 
       u_lift_autoconv_params& est = m_stereoAutoConv->estimatorParams();
       est.percentile     = options->stereoAutoConvPercentile;
@@ -664,8 +694,13 @@ namespace dxvk {
       options->stereoUnitsPerMeter > 0.0f
         ? str::format(", ", options->stereoUnitsPerMeter, " units/m") : std::string(),
       m_stereoAutoConv != nullptr
-        ? str::format(", ", options->stereoAutoConvRateHz, " Hz, p", options->stereoAutoConvPercentile,
-            ", min confidence ", options->stereoAutoConvMinConfidence) : std::string(),
+        ? str::format(", ", options->stereoAutoConvRateHz, " Hz, ",
+            options->stereoAutoConvSubject ? "subject rule"
+              : options->stereoAutoConvThirds ? "thirds rule (p5..p95, 1/3 in front)" : "stereographer rule",
+            ", p", options->stereoAutoConvPercentile,
+            ", tau ", options->stereoAutoConvTau, " / ", options->stereoAutoConvTauCut, " s",
+            options->stereoAutoConvSubject
+              ? str::format(", min confidence ", options->stereoAutoConvMinConfidence) : std::string()) : std::string(),
       "), disparity ceiling ",
       m_stereoCeiling != nullptr
         ? str::format("budget ", options->stereoDisparityBudget,
@@ -782,12 +817,33 @@ namespace dxvk {
 
     m_stereoParamsFromXr = sepFromXr;
 
+    // Where the scene the estimator measured ends, relative to its plane.
+    // Meaningful only while that plane is the one pushed.
+    float backRatio = 0.0f;
+
+    if (selection.source == StereoConvSource::Auto
+     && m_parent->GetOptions()->stereoBackgroundBehind
+     && m_stereoAutoStats.planeNearness > 0.0f
+     && m_stereoAutoStats.farNearness > 0.0f) {
+      float target = std::min(m_stereoAutoStats.farNearness / m_stereoAutoStats.planeNearness, 1.0f);
+      float tau = m_parent->GetOptions()->stereoAutoConvTau;
+
+      m_stereoBackRatio = m_stereoBackRatio > 0.0f && tau > 0.0f
+        ? target + (m_stereoBackRatio - target) * std::exp(-dt / tau)
+        : target;
+      backRatio = m_stereoBackRatio;
+    } else {
+      m_stereoBackRatio = 0.0f;
+    }
+
     if (!m_stereoPlanePushed
      || m_stereoPlane.dc != selection.dc
-     || m_stereoPlane.mode != selection.mode) {
-      pContext->SetStereoPlane(selection.dc, selection.mode);
+     || m_stereoPlane.mode != selection.mode
+     || m_stereoPlane.backRatio != backRatio) {
+      pContext->SetStereoPlane(selection.dc, selection.mode, backRatio);
       m_stereoPlane.dc = selection.dc;
       m_stereoPlane.mode = selection.mode;
+      m_stereoPlane.backRatio = backRatio;
       m_stereoPlanePushed = true;
     }
 

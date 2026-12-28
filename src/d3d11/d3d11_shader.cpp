@@ -273,6 +273,7 @@ namespace dxvk {
       paramType.addStructMember(ir::ScalarType::eF32);
       paramType.addStructMember(ir::ScalarType::eF32);
       paramType.addStructMember(ir::ScalarType::eU32);
+      paramType.addStructMember(ir::ScalarType::eF32);
 
       info.paramData = builder.add(ir::Op::DclPushData(paramType,
         entryPoint, D3D11StereoPushDataOffset, ir::ShaderStageMask()));
@@ -283,6 +284,7 @@ namespace dxvk {
       builder.add(ir::Op::DebugMemberName(info.paramData, 3u, "sepY"));
       builder.add(ir::Op::DebugMemberName(info.paramData, 4u, "dc"));
       builder.add(ir::Op::DebugMemberName(info.paramData, 5u, "mode"));
+      builder.add(ir::Op::DebugMemberName(info.paramData, 6u, "backRatio"));
 
       // The "last pre-rasterization stage" flag goes into this stage's
       // local block at offset 0, same as maxTessFactor for hull shaders.
@@ -321,6 +323,9 @@ namespace dxvk {
       }
     }
 
+    // Whatever this stage or emitStereoShift emits is stored in the
+    // on-disk shader cache: after a change here, raise the stage number
+    // in CacheVersion (dxvk_shader_cache.cpp).
     static void emitStereoLayer(
             dxbc_spv::ir::Builder&    builder,
             dxbc_spv::ir::SsaDef      ref,
@@ -356,7 +361,22 @@ namespace dxvk {
       // sep = applyShift ? (viewIndex == 0 ? sepL : sepR) : 0
       auto applyShift = builder.addBefore(ref, ir::Op::PushDataLoad(
         ir::ScalarType::eU32, info.stageData, ir::SsaDef()));
-      // Bit 0 = apply the shift, bit 1 = eye layer (layered replay)
+      // Bit 0 = apply the shift, bit 1 = eye layer (layered replay),
+      // bit 2 = a view buffer already sheared about w = convergence
+      auto followDepth = builder.addBefore(ref, ir::Op::IAnd(
+        ir::ScalarType::eU32, applyShift, builder.makeConstant(4u)));
+      auto follow = builder.addBefore(ref, ir::Op::INe(
+        ir::ScalarType::eBool, followDepth, builder.makeConstant(0u)));
+      // bit 3 = background draw
+      auto backBit = builder.addBefore(ref, ir::Op::IAnd(
+        ir::ScalarType::eU32, applyShift, builder.makeConstant(8u)));
+      auto back = builder.addBefore(ref, ir::Op::INe(
+        ir::ScalarType::eBool, backBit, builder.makeConstant(0u)));
+      // bit 4 = the draw's submitted depth is pinned to the far value
+      auto farBit = builder.addBefore(ref, ir::Op::IAnd(
+        ir::ScalarType::eU32, applyShift, builder.makeConstant(16u)));
+      auto farPinned = builder.addBefore(ref, ir::Op::INe(
+        ir::ScalarType::eBool, farBit, builder.makeConstant(0u)));
       applyShift = builder.addBefore(ref, ir::Op::IAnd(
         ir::ScalarType::eU32, applyShift, builder.makeConstant(1u)));
       auto apply = builder.addBefore(ref, ir::Op::INe(
@@ -382,6 +402,8 @@ namespace dxvk {
 
       auto sep = builder.addBefore(ref, ir::Op::Select(
         ir::ScalarType::eF32, isLeft, sepL, sepR));
+      auto sepEye = sep;
+      auto sepYEye = sepY;
       sep = builder.addBefore(ref, ir::Op::Select(
         ir::ScalarType::eF32, apply, sep, builder.makeConstant(0.0f)));
       sepY = builder.addBefore(ref, ir::Op::Select(
@@ -451,6 +473,74 @@ namespace dxvk {
       auto shifted = builder.addBefore(ref, ir::Op::FMad(
         ir::ScalarType::eF32, sep, depth, x));
 
+      // A patched view buffer (option A) put the eye offset into the
+      // game's own matrices: sep * (w - w_p), with w_p the plane's depth
+      // for that camera, passed as the convergence. That assumes the
+      // vertex is as far away as its w says. A shader that draws a sky or
+      // a backdrop as a small shell around the camera and pins its depth
+      // to the far plane says otherwise, and the depth value is what the
+      // game shows the depth test, so the offset follows it: the stage
+      // adds sep * (w_p - w_c), which makes the total sep * (w - w_c) as
+      // for every other draw. Reverse-Z only (the patch knows no other
+      // plane), perspective output only.
+      follow = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, follow, isReverseZ));
+      follow = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, follow, isPerspective));
+
+      auto rest = builder.addBefore(ref, ir::Op::FSub(
+        ir::ScalarType::eF32, convergence, wcReverseZ));
+      rest = builder.addBefore(ref, ir::Op::Select(
+        ir::ScalarType::eF32, follow, rest, builder.makeConstant(0.0f)));
+      shifted = builder.addBefore(ref, ir::Op::FMad(
+        ir::ScalarType::eF32, sepEye, rest, shifted));
+
+      // Background draws: drawn into a freshly cleared depth buffer without
+      // writing depth, so everything drawn after covers them whatever
+      // their own depth says. Stereo keeps that order: such a vertex comes
+      // out no nearer than the farthest of the scene, at the depth
+      // w_c / backRatio. Offset sep * (w - w_c) becomes
+      // sep * max(w - w_c, w - backRatio * w), i.e. plus
+      // sep * max(0, w_c - backRatio * w). Only where the offset is about
+      // w_c: the clip-space shift, or a view buffer corrected above.
+      auto backRatio = builder.addBefore(ref, ir::Op::PushDataLoad(
+        ir::ScalarType::eF32, info.paramData, builder.makeConstant(6u)));
+      auto backOn = builder.addBefore(ref, ir::Op::FGt(
+        ir::ScalarType::eBool, backRatio, builder.makeConstant(0.0f)));
+      back = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, back, backOn));
+      back = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, back, isPerspective));
+      auto aboutPlane = builder.addBefore(ref, ir::Op::BOr(
+        ir::ScalarType::eBool, apply, follow));
+      back = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, back, aboutPlane));
+
+      // Far-pinned draws: the game submits the far plane for every pixel,
+      // so the draw is infinitely far whatever w its vertices carry. It
+      // gets the offset of infinity under the current plane and strength,
+      // sep * w: the floor above with the far end at infinity (ratio 0).
+      // The context sets the bit only where the offset is about w_c.
+      farPinned = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, farPinned, isPerspective));
+      backRatio = builder.addBefore(ref, ir::Op::Select(
+        ir::ScalarType::eF32, farPinned, builder.makeConstant(0.0f), backRatio));
+      back = builder.addBefore(ref, ir::Op::BOr(
+        ir::ScalarType::eBool, back, farPinned));
+
+      auto gap = builder.addBefore(ref, ir::Op::FMul(
+        ir::ScalarType::eF32, backRatio, w));
+      gap = builder.addBefore(ref, ir::Op::FSub(
+        ir::ScalarType::eF32, wc, gap));
+      auto gapPositive = builder.addBefore(ref, ir::Op::FGt(
+        ir::ScalarType::eBool, gap, builder.makeConstant(0.0f)));
+      back = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, back, gapPositive));
+      gap = builder.addBefore(ref, ir::Op::Select(
+        ir::ScalarType::eF32, back, gap, builder.makeConstant(0.0f)));
+      shifted = builder.addBefore(ref, ir::Op::FMad(
+        ir::ScalarType::eF32, sepEye, gap, shifted));
+
       builder.addBefore(ref, ir::Op::OutputStore(
         position, builder.makeConstant(0u), shifted));
 
@@ -458,6 +548,10 @@ namespace dxvk {
         ir::ScalarType::eF32, position, builder.makeConstant(1u)));
       auto shiftedY = builder.addBefore(ref, ir::Op::FMad(
         ir::ScalarType::eF32, sepY, depth, y));
+      shiftedY = builder.addBefore(ref, ir::Op::FMad(
+        ir::ScalarType::eF32, sepYEye, rest, shiftedY));
+      shiftedY = builder.addBefore(ref, ir::Op::FMad(
+        ir::ScalarType::eF32, sepYEye, gap, shiftedY));
 
       builder.addBefore(ref, ir::Op::OutputStore(
         position, builder.makeConstant(1u), shiftedY));

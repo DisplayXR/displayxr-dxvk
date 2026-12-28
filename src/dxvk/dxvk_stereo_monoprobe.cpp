@@ -321,8 +321,21 @@ namespace dxvk {
     const float* luma = reinterpret_cast<const float*>(slot.buffer->mapPtr(0));
     bool ok = luma != nullptr;
 
-    if (ok)
+    if (ok) {
       result = dxr_flat_measure(luma, luma + DXR_FLAT_CELLS, &m_params);
+
+      // Both eyes black (no cell above DarkCellMax): no verdict, whatever
+      // faint detail the grid still holds.
+      float brightest = 0.0f;
+
+      for (uint32_t i = 0; i < LumaCount; i++)
+        brightest = std::max(brightest, luma[i]);
+
+      if (brightest <= DarkCellMax) {
+        result.verdict = DXR_FLAT_VERDICT_NONE;
+        result.flat = 0;
+      }
+    }
 
     slot.pending.store(false, std::memory_order_release);
     m_readIndex = (m_readIndex + 1u) % RingSize;

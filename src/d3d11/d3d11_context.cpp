@@ -30,7 +30,23 @@ namespace dxvk {
       // Bit 0: clip-space shift (geometry passes without a shearing view
       // buffer), bit 1: target layer.
       D3D11StereoStagePushData pushData = { };
-      pushData.applyShift = (geometry && !cbShiftStage ? 1u : 0u) | (eye << 1u);
+      // Bit 2: the view buffer sheared about the plane at w = convergence;
+      // add the rest of the offset the vertex's depth value asks for.
+      bool followDepth = geometry && cbShiftStage && cbPlane > 0.0f;
+
+      // Bit 3: background draw, where the offset is about the plane
+      pushData.applyShift = (geometry && !cbShiftStage ? 1u : 0u) | (eye << 1u)
+        | (followDepth ? 4u : 0u)
+        | (geometry && background && (!cbShiftStage || followDepth) ? 8u : 0u)
+        | (geometry && infinity && (!cbShiftStage || followDepth || params.mode == 0u) ? 16u : 0u);
+
+      if (unlikely(diagLog)) {
+        Logger::info(str::format("D3D11: stereo: bind layered eye ", eye, " stage ", uint32_t(shiftStage),
+          " bits ", pushData.applyShift, " geometry ", geometry, " infinity ", infinity,
+          " cbShiftStage ", cbShiftStage, " cbPlane ", cbPlane, " mode ", params.mode, " dc ", params.dc,
+          " conv ", params.convergence, " sep ", params.sepL, "/", params.sepR, " back ", params.backRatio,
+          " cbSubs ", cbSubs.size()));
+      }
 
       ctx->pushData(shiftStage, 0, sizeof(pushData), &pushData);
 
@@ -39,10 +55,19 @@ namespace dxvk {
         eyeData.sepL = eye ? params.sepR : params.sepL;
         eyeData.sepR = eyeData.sepL;
 
+        if (followDepth)
+          eyeData.convergence = cbPlane;
+
         ctx->pushData(VK_SHADER_STAGE_ALL_GRAPHICS,
           D3D11StereoPushDataOffset, sizeof(eyeData), &eyeData);
       }
     } else if (isGraphics) {
+      if (unlikely(diagLog)) {
+        Logger::info(str::format("D3D11: stereo: bind per-eye pass eye ", eye, " stage ", uint32_t(shiftStage),
+          " geometry ", geometry, " infinity ", infinity, " cbShiftStage ", cbShiftStage, " cbPlane ", cbPlane,
+          " mode ", params.mode, " cbSubs ", cbSubs.size()));
+      }
+
       DxvkRenderTargets renderTargets = targets;
 
       for (const auto& sub : targetSubs) {
@@ -67,7 +92,13 @@ namespace dxvk {
           // offset in its projection, so the clip-space shift must not
           // be applied on top of it.
           D3D11StereoStagePushData pushData = { };
-          pushData.applyShift = cbShiftStage ? 0u : 1u;
+          pushData.applyShift = cbShiftStage ? (cbPlane > 0.0f ? 4u : 0u) : 1u;
+
+          if (background && (pushData.applyShift & 5u))
+            pushData.applyShift |= 8u;
+
+          if (infinity && ((pushData.applyShift & 5u) || params.mode == 0u))
+            pushData.applyShift |= 16u;
 
           ctx->pushData(shiftStage, 0, sizeof(pushData), &pushData);
         }
@@ -75,6 +106,9 @@ namespace dxvk {
         D3D11StereoPushData pushData = params;
         pushData.sepL = eye ? params.sepR : params.sepL;
         pushData.sepR = pushData.sepL;
+
+        if (cbShiftStage && cbPlane > 0.0f)
+          pushData.convergence = cbPlane;
 
         ctx->pushData(VK_SHADER_STAGE_ALL_GRAPHICS,
           D3D11StereoPushDataOffset, sizeof(pushData), &pushData);
@@ -4148,10 +4182,109 @@ namespace dxvk {
       if (view == nullptr)
         return;
 
-      auto& entry = m_sceneDepth.entries[m_sceneDepth.find(view->image())];
+      int32_t index = m_sceneDepth.find(view->image());
+      auto& entry = m_sceneDepth.entries[index];
       entry.clearSeen = true;
       entry.clearValue = Depth;
+      entry.writtenSinceClear = false;
+      entry.clears += 1u;
+
+      if (m_stereoLayerDrawsSince) {
+        m_stereoLayer += 1u;
+        m_stereoLayerDrawsSince = 0u;
+      }
+
+      if (unlikely(m_stereoLayerLog))
+        StereoLayerEvent(str::format("clear#", index, "(", Depth, ") layer ", m_stereoLayer));
     }
+  }
+
+
+  template<typename ContextType>
+  bool D3D11CommonContext<ContextType>::StereoCentredIsSky(
+    const D3D11StereoObjectTag&       Tag,
+          float*                      Deltas) {
+    const void* vs = m_state.vs.ptr();
+    const void* vb = m_state.ia.vertexBuffers[0].buffer.ptr();
+
+    StereoCentredMesh* mesh = nullptr;
+
+    for (uint32_t i = 0; i < m_stereoCentredCount && !mesh; i++) {
+      if (m_stereoCentred[i].vs == vs && m_stereoCentred[i].vb == vb)
+        mesh = &m_stereoCentred[i];
+    }
+
+    if (!mesh) {
+      // First sight: nothing to compare with, so not a sky yet. A full
+      // table leaves later meshes undecided, which is the safe side.
+      if (m_stereoCentredCount < m_stereoCentred.size()) {
+        mesh = &m_stereoCentred[m_stereoCentredCount++];
+        mesh->vs = vs;
+        mesh->vb = vb;
+        std::memcpy(mesh->refM, Tag.rM, sizeof(mesh->refM));
+        std::memcpy(mesh->refV, Tag.rV, sizeof(mesh->refV));
+        mesh->state = 0u;
+      }
+
+      return false;
+    }
+
+    // How far the object's own rotation (in the world) and its rotation
+    // in the view have moved since the first sight
+    auto product = [] (const float* v, const float* m, float* o) {
+      for (uint32_t c = 0; c < 3u; c++) {
+        for (uint32_t r = 0; r < 3u; r++)
+          o[c * 3u + r] = v[r] * m[c * 3u] + v[3u + r] * m[c * 3u + 1u] + v[6u + r] * m[c * 3u + 2u];
+      }
+    };
+
+    float now[9], ref[9];
+    product(Tag.rV, Tag.rM, now);
+    product(mesh->refV, mesh->refM, ref);
+
+    float dM = 0.0f, dV = 0.0f, dO = 0.0f;
+
+    for (uint32_t i = 0; i < 9u; i++) {
+      dM = std::max(dM, std::abs(Tag.rM[i] - mesh->refM[i]));
+      dV = std::max(dV, std::abs(Tag.rV[i] - mesh->refV[i]));
+      dO = std::max(dO, std::abs(now[i] - ref[i]));
+    }
+
+    // Rotation entries are at most 1: this is their rounding
+    constexpr float Tol = 32.0f * std::numeric_limits<float>::epsilon();
+
+    if (dO > Tol && dM < dO)
+      mesh->state = 1u;   // turns in the view with the camera: fixed in the world
+    else if (dM > Tol && dO < dM)
+      mesh->state = 2u;   // turns in the world with the camera: fixed in the view
+
+    if (Deltas) {
+      Deltas[0] = dM;
+      Deltas[1] = dV;
+      Deltas[2] = dO;
+    }
+
+    return mesh->state == 1u;
+  }
+
+
+  template<typename ContextType>
+  void D3D11CommonContext<ContextType>::StereoLayerEvent(
+    const std::string&                      Event) {
+    // Draws since the last event: depth-tested into a scene depth
+    // candidate / untested with one bound / anything else
+    if (m_stereoLayerDraws[0] || m_stereoLayerDraws[1] || m_stereoLayerDraws[2] || m_stereoLayerDraws[3]) {
+      if (m_stereoLayerLine.size() < 1200u) {
+        m_stereoLayerLine += str::format(" draws(", m_stereoLayerDraws[0], "+", m_stereoLayerDraws[3],
+          "[", m_stereoLayerDraws[4], "]/", m_stereoLayerDraws[1], "/", m_stereoLayerDraws[2], ")");
+      }
+
+      for (auto& n : m_stereoLayerDraws)
+        n = 0u;
+    }
+
+    if (!Event.empty() && m_stereoLayerLine.size() < 1200u)
+      m_stereoLayerLine += " " + Event;
   }
 
 
@@ -4159,6 +4292,150 @@ namespace dxvk {
   void D3D11CommonContext<ContextType>::RotateSceneDepthFrame() {
     if constexpr (!IsDeferred) {
       auto& entries = m_sceneDepth.entries;
+
+      static const bool layerLog = env::getEnvVar("DXVK_STEREO_LAYER_LOG") == "1";
+      m_stereoLayerLog = layerLog;
+
+      if (unlikely(layerLog)) {
+        StereoLayerEvent(std::string());
+
+        static const bool vsCycleLog = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "vs";
+        m_stereoLayerDetail = (m_stereoLayerFrame % (vsCycleLog ? 60u : 240u)) == 1u;
+
+        if (!(m_stereoLayerFrame++ % 240u)) {
+          Logger::info(str::format("D3D11: stereo: frame layers (draws: depth-tested writing + not writing [of those blended] / untested / no scene depth):",
+            m_stereoLayerLine.empty() ? std::string(" none") : m_stereoLayerLine,
+            "; eye offset by clip shift ", m_stereoLayerPaths[0],
+            ", view buffer + depth ", m_stereoLayerPaths[1],
+            ", view buffer alone ", m_stereoLayerPaths[2],
+            ", background draws ", m_stereoLayerPaths[3],
+            ", overlay draws ", m_stereoLayerPaths[4],
+            ", far-pinned draws ", m_stereoLayerPaths[5]));
+        }
+
+        for (auto& n : m_stereoLayerPaths)
+          n = 0u;
+
+        m_stereoLayerLine.clear();
+      }
+
+      m_stereoLayer = 0u;
+      m_stereoLayerDrawsSince = 0u;
+      m_stereoPickDrawn = false;
+      m_stereoLayerRun = -1;
+
+      m_stereoGeoCount = m_stereoGeoIndex;
+      m_stereoGeoIndex = 0u;
+
+      { static const bool bitCycle = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "bits";
+
+        if (unlikely(bitCycle)) {
+          static const auto t0 = dxvk::high_resolution_clock::now();
+          uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+            dxvk::high_resolution_clock::now() - t0).count());
+
+          // The scene counts as loaded once the frame has held 80 or more
+          // eye-offset draws for 6 s (or after 85 s, whatever it holds)
+          if (m_stereoGeoCount < 80u && ms < 85000u)
+            m_stereoDiagBitStart = ms;
+
+          int32_t step = -2;
+
+          if (ms >= m_stereoDiagBitStart + 6000u)
+            step = int32_t((ms - m_stereoDiagBitStart - 6000u) / 5000u);
+
+          if (step != m_stereoDiagBitStep) {
+            m_stereoDiagBitStep = step;
+            m_stereoDiagBit = step >= 0 && step < 7 ? step : -1;
+            Logger::info(str::format("D3D11: stereo: bit step ", step, " (no eye offset for draws with index bit ",
+              m_stereoDiagBit, "), ", m_stereoGeoCount, " eye-offset draws in the frame"));
+          }
+        }
+      }
+
+      { static const bool vsCycle = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "vs";
+
+        // One step of 5 s per entry of DXVK_STEREO_MUTE_VS ("name:o" draws
+        // that vertex shader's draws without eye offset, "name:s" leaves
+        // them out), once the scene has loaded
+        if (unlikely(vsCycle)) {
+          static const auto t0 = dxvk::high_resolution_clock::now();
+          uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+            dxvk::high_resolution_clock::now() - t0).count());
+
+          if (m_stereoGeoCount < 80u && ms < 85000u)
+            m_stereoDiagBitStart = ms;
+
+          int32_t step = -2;
+
+          if (ms >= m_stereoDiagBitStart + 6000u)
+            step = int32_t((ms - m_stereoDiagBitStart - 6000u) / 5000u);
+
+          if (step != m_stereoDiagBitStep) {
+            m_stereoDiagBitStep = step;
+            m_stereoDiagVsStep = step;
+            Logger::info(str::format("D3D11: stereo: bit step ", step, " (vertex shader entry ", step, " of the list), ",
+              m_stereoGeoCount, " eye-offset draws in the frame"));
+          }
+        }
+      }
+
+      { static const bool runCycle = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "runs";
+
+        if (unlikely(runCycle)) {
+          static const auto t0 = dxvk::high_resolution_clock::now();
+          auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            dxvk::high_resolution_clock::now() - t0).count();
+          // 15 s each: runs 1, 2, 3, none, 0
+          static const int32_t order[5] = { 1, 2, 3, -1, 0 };
+          int32_t run = seconds < 30 ? -1 : order[((seconds - 30) / 15) % 5];
+
+          if (run != m_stereoDiagRun) {
+            m_stereoDiagRun = run;
+            Logger::info(str::format("D3D11: stereo: no eye offset for non-writing run ", run, " at ", seconds, " s"));
+          }
+        }
+      }
+
+      // Diagnostic, DXVK_STEREO_LAYER_MUTE=funcs: every 15 s the background
+      // rule is given to the non-writing draws of the scene pass with
+      // another depth function (none, GREATER_EQUAL, ALWAYS, LESS), to see
+      // in a capture which draws a thing is made of
+      { static const bool funcCycle = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "funcs";
+
+        if (unlikely(funcCycle)) {
+          static const auto t0 = dxvk::high_resolution_clock::now();
+          static const int32_t funcs[4] = { 0, int32_t(D3D11_COMPARISON_GREATER_EQUAL),
+            int32_t(D3D11_COMPARISON_ALWAYS), int32_t(D3D11_COMPARISON_LESS) };
+          auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            dxvk::high_resolution_clock::now() - t0).count();
+          int32_t func = funcs[(seconds / 15) % 4];
+
+          if (func != m_stereoDiagFunc) {
+            m_stereoDiagFunc = func;
+            Logger::info(str::format("D3D11: stereo: background rule on depth function ", func, " at ", seconds, " s"));
+          }
+        }
+      }
+      m_stereoLayerLastKind = ~0u;
+
+      // Diagnostic, DXVK_STEREO_LAYER_MUTE=cycle: every 20 s another layer
+      // of the frame is drawn without an eye offset (none, 0, 1, 2, ...),
+      // to see in a capture which layer a thing belongs to
+      { static const bool muteCycle = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "cycle";
+
+        if (unlikely(muteCycle)) {
+          static const auto t0 = dxvk::high_resolution_clock::now();
+          auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            dxvk::high_resolution_clock::now() - t0).count();
+          int32_t muted = int32_t((seconds / 20) % 4) - 1;
+
+          if (muted != m_stereoLayerMuted) {
+            m_stereoLayerMuted = muted;
+            Logger::info(str::format("D3D11: stereo: layer mute: ", muted, " at ", seconds, " s"));
+          }
+        }
+      }
 
       // Gate: a handful of depth-tested draws (a test scene has ~5; a game
       // hundreds) and at least half the back
@@ -4262,6 +4539,10 @@ namespace dxvk {
         e.depthTestedDraws = 0u;
         e.greaterDraws = 0u;
         e.lessDraws = 0u;
+        e.clearsPrev = e.clears;
+        e.clears = 0u;
+        e.writesPrev = e.writes;
+        e.writes = 0u;
 
         if (e.idleFrames > MaxIdleFrames) {
           entries.erase(entries.begin() + i);
@@ -4381,6 +4662,154 @@ namespace dxvk {
 
     // Same selection as BindStereoShiftStage, so that the
     // replay can disable and restore the clip-space shift
+    bool overlay = geometry && m_stereoDrawOverlay
+      && m_parent->GetOptions()->stereoOverlayPasses;
+
+    // Drawn over the scene with nothing to hide it: an overlay as well
+    if (geometry && m_stereoDrawUntested == 2u
+     && m_parent->GetOptions()->stereoUntestedSceneDraws)
+      overlay = true;
+
+    uint32_t geoIndex = 0u;
+
+    if (unlikely(m_stereoLayerLog) && geometry) {
+      geoIndex = m_stereoGeoIndex++;
+
+      if (m_stereoDiagBit >= 0 && ((geoIndex >> uint32_t(m_stereoDiagBit)) & 1u))
+        overlay = true;
+    }
+
+    bool vsListed = false;
+
+    { static const std::string vsList = env::getEnvVar("DXVK_STEREO_MUTE_VS");
+
+      if (unlikely(m_stereoLayerLog) && geometry && !vsList.empty() && m_state.vs.ptr()) {
+        const std::string name = m_state.vs->GetCommonShader()->GetName();
+        size_t pos = 0u;
+        int32_t index = 0;
+
+        while (pos < vsList.size()) {
+          size_t end = vsList.find(',', pos);
+
+          if (end == std::string::npos)
+            end = vsList.size();
+
+          std::string entry = vsList.substr(pos, end - pos);
+          size_t colon = entry.find(':');
+
+          if (name.find(entry.substr(0u, colon)) != std::string::npos) {
+            vsListed = true;
+
+            if (index == m_stereoDiagVsStep) {
+              if (colon != std::string::npos && colon + 1u < entry.size() && entry[colon + 1u] == 's') {
+                State.diagSkip = true;
+                return true;
+              }
+
+              overlay = true;
+            }
+          }
+
+          index += 1;
+          pos = end + 1u;
+        }
+      }
+    }
+
+    bool geometryDraw = geometry;
+
+    if (unlikely(m_stereoLayerLog) && overlay)
+      m_stereoLayerPaths[4] += 1u;
+
+    if (unlikely(overlay || (geometry && int32_t(m_stereoLayer) == m_stereoLayerMuted))) {
+      // An overlay draw is screen-space work, like a draw with the depth
+      // test off: both eyes get it without an offset, from either path
+      // (the same for a layer muted by the diagnostic)
+      geometry = false;
+
+      for (auto& sub : State.cbSubs) {
+        if (sub.shear)
+          sub.eyes[1] = sub.eyes[0] = sub.restore;
+      }
+    }
+
+    // A mesh that travels with the camera and keeps its orientation in
+    // the world has no parallax under camera motion: infinitely far. It
+    // leaves the sheared view buffers and takes the clip shift with the
+    // offset of infinity (sep * w), which is exact for any w it carries.
+    bool skyDraw = false;
+    std::string objNote;
+
+    if (geometry && m_parent->GetOptions()->stereoCameraCentred) {
+      const auto& cbs = m_state.cbv[D3D11ShaderType::eVertex];
+      uint32_t usedMask = m_state.lazy.bindingsUsed[D3D11ShaderType::eVertex].cbvMask;
+
+      for (uint32_t slot : bit::BitMask(usedMask)) {
+        auto buffer = cbs.buffers[slot].buffer.ptr();
+
+        if (unlikely(m_stereoLayerDetail) && buffer && !buffer->StereoObjectTag().valid) {
+          const D3D11StereoObjectTag& t = buffer->StereoObjectTag();
+          objNote += str::format(" cb", slot, ":", buffer->Desc()->ByteWidth, "b");
+
+          if (t.seen) {
+            objNote += str::format("[not affine, bottom ", t.raw[3], " ", t.raw[7], " ", t.raw[11], " ", t.raw[15],
+              " col3 ", t.raw[12], " ", t.raw[13], " ", t.raw[14], "]");
+          }
+        }
+
+        if (!buffer || cbs.buffers[slot].constantOffset || !buffer->StereoObjectTag().valid)
+          continue;
+
+        const D3D11StereoObjectTag& tag = buffer->StereoObjectTag();
+        float deltas[3] = { };
+
+        if (tag.atEye)
+          skyDraw = StereoCentredIsSky(tag, deltas);
+
+        if (unlikely(m_stereoLayerDetail)) {
+          objNote += str::format(" obj cb", slot, ":", buffer->Desc()->ByteWidth, "b", " |t_view| ", tag.tOv, " tol ", tag.tol,
+            " origin ", tag.raw[12], " ", tag.raw[13], " ", tag.raw[14], " inverse-error ", tag.inverseError,
+            tag.atEye ? str::format(" AT-EYE dM ", deltas[0], " dV ", deltas[1], " dMV ", deltas[2],
+              skyDraw ? " world-fixed" : " not decided or view-fixed") : std::string(),
+            " tview ", tag.tV[0], " ", tag.tV[1], " ", tag.tV[2],
+            " cam ", tag.cam[0], " ", tag.cam[1], " ", tag.cam[2]);
+
+          if (vsListed) {
+            objNote += " rM";
+            for (uint32_t i = 0; i < 9u; i++)
+              objNote += str::format(" ", tag.rM[i]);
+            objNote += " rV";
+            for (uint32_t i = 0; i < 9u; i++)
+              objNote += str::format(" ", tag.rV[i]);
+            objNote += " ;";
+          }
+        }
+
+        break;
+      }
+    }
+
+    if (skyDraw) {
+      for (auto& sub : State.cbSubs) {
+        if (sub.shear) {
+          sub.eyes[1] = sub.eyes[0] = sub.restore;
+          sub.shear = false;
+        }
+      }
+    }
+
+    { static const bool diagClip = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "clip";
+
+      if (unlikely(diagClip) && geometry && m_stereoDiagClipDraw) {
+        for (auto& sub : State.cbSubs) {
+          if (sub.shear) {
+            sub.eyes[1] = sub.eyes[0] = sub.restore;
+            sub.shear = false;
+          }
+        }
+      }
+    }
+
     State.isGraphics = true;
     State.shiftStage = VK_SHADER_STAGE_VERTEX_BIT;
 
@@ -4389,8 +4818,82 @@ namespace dxvk {
     else if (m_state.ds.ptr() != nullptr)
       State.shiftStage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
 
-    for (const auto& sub : State.cbSubs)
-      State.cbShiftStage |= sub.shear && (sub.stages & State.shiftStage) != 0u;
+    for (const auto& sub : State.cbSubs) {
+      if (sub.shear && (sub.stages & State.shiftStage) != 0u) {
+        // Several sheared buffers on one stage share the frame's plane;
+        // one without a known plane switches the correction off
+        State.cbPlane = State.cbShiftStage ? std::min(State.cbPlane, sub.plane) : sub.plane;
+        State.cbShiftStage = true;
+      }
+    }
+
+    if (!m_parent->GetOptions()->stereoViewCbFollowDepth)
+      State.cbPlane = 0.0f;
+
+    State.background = geometry && m_stereoDrawBackground
+      && m_parent->GetOptions()->stereoBackgroundBehind;
+
+    // Wins over the background floor: the game's own depth says where
+    // the draw is. (An overlay pass is no geometry pass any more here.)
+    State.infinity = geometry && m_stereoDrawInfinity
+      && m_parent->GetOptions()->stereoFarPinnedAtInfinity;
+
+    // A masked draw is behind everything in the scene, by the game's own
+    // mask: the offset of infinity. (An unmasked one became an overlay
+    // above.) Its clip w is no distance, so it is not used.
+    if (geometry && m_stereoDrawUntested == 1u
+     && m_parent->GetOptions()->stereoUntestedSceneDraws)
+      State.infinity = true;
+
+    if (State.infinity)
+      State.background = false;
+
+    if (skyDraw) {
+      State.infinity = true;
+      State.background = false;
+      State.diagLog = m_stereoLayerDetail;
+    }
+
+    if (unlikely(m_stereoLayerLog) && State.infinity)
+      m_stereoLayerPaths[5] += 1u;
+
+    if (unlikely(m_stereoLayerDetail) && geometryDraw) {
+      auto ds = m_state.om.dsState.ptr();
+      std::string what;
+      StereoDrawMaskedByScene(&what);
+      const D3D11_VIEWPORT& vp = m_state.rs.viewports[0];
+      bool tracked = m_sceneDepth.current >= 0 && m_state.om.dsv.ptr() == m_sceneDepth.currentDsv;
+
+      Logger::info(str::format("D3D11: stereo: g", geoIndex,
+        tracked ? " tracked" : (m_state.om.dsv.ptr() ? " other-depth" : " no-depth"),
+        ds ? str::format(" depth ", ds->Desc().DepthEnable ? 1 : 0, " func", uint32_t(ds->Desc().DepthFunc),
+               " write ", uint32_t(ds->Desc().DepthWriteMask),
+               " stencil ", ds->Desc().StencilEnable ? 1 : 0, "/", uint32_t(ds->Desc().FrontFace.StencilFunc),
+               "/", m_state.om.stencilRef) : std::string(" depth default"),
+        " vp ", vp.Width, "x", vp.Height, " ", vp.MinDepth, "..", vp.MaxDepth,
+        " ", what,
+        " vs ", m_state.vs.ptr() ? m_state.vs->GetCommonShader()->GetName() : std::string("none"),
+        " ps ", m_state.ps.ptr() ? m_state.ps->GetCommonShader()->GetName() : std::string("none"),
+        objNote,
+        " -> ", !geometry ? "no offset"
+              : State.infinity ? "infinity"
+              : State.background ? "background floor"
+              : State.cbShiftStage ? (State.cbPlane > 0.0f ? "view buffer + depth" : "view buffer") : "clip shift"));
+    }
+
+    if (unlikely(m_stereoLayerDetail) && !m_stereoLayerNote.empty()) {
+      Logger::info(str::format("D3D11: stereo: draw ", m_stereoLayerNote,
+        " -> ", !geometry ? (overlay ? "overlay" : "screen-space")
+              : State.infinity ? "infinity"
+              : State.background ? "background floor"
+              : State.cbShiftStage ? (State.cbPlane > 0.0f ? "view buffer + depth" : "view buffer") : "clip shift"));
+      m_stereoLayerNote.clear();
+    }
+
+    if (unlikely(m_stereoLayerLog) && geometry) {
+      m_stereoLayerPaths[State.cbShiftStage ? (State.cbPlane > 0.0f ? 1u : 2u) : 0u] += 1u;
+      m_stereoLayerPaths[3] += State.background ? 1u : 0u;
+    }
 
     // BindStereoShiftStage pushed 1 to this stage while a stereo target
     // is bound, unless the shift is disabled; restore() puts that back
@@ -4774,6 +5277,7 @@ namespace dxvk {
       sub.eyes = { buffer->GetStereoEyeSlice(0, offset, length), buffer->GetStereoEyeSlice(1, offset, length) };
       sub.restore = buffer->GetBufferSlice(offset, length);
       sub.shear = buffer->StereoEyeCopiesShear();
+      sub.plane = buffer->StereoEyeCopiesPlane();
       State.cbSubs.push_back(std::move(sub));
     }
   }
