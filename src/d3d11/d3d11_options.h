@@ -253,6 +253,29 @@ namespace dxvk {
     /// Env: DXVK_STEREO_VIEWCB=1/0 overrides d3d11.stereoViewCb.
     bool stereoViewCb = false;
 
+    /// Option A: the eye offset of a draw that reads a patched view buffer
+    /// follows the depth value its vertices submit, like every other draw,
+    /// instead of their w alone. Matters for a sky or backdrop drawn as a
+    /// small shell around the camera with its depth pinned to the far
+    /// plane: by w it comes out in front of the scene, by depth at infinity.
+    bool stereoViewCbFollowDepth = true;
+
+    /// Background draws stay behind the scene. A draw that tests depth
+    /// without writing it, issued while the scene depth is still as its
+    /// clear left it, is covered by everything drawn afterwards, whatever
+    /// distance its own geometry has (a star field or sky drawn first as
+    /// a small shell around the camera). Stereo keeps that order: such a
+    /// draw comes out no nearer than the far end of the measured scene
+    /// (the 2nd percentile of nearness, the far figure the ceiling uses).
+    bool stereoBackgroundBehind = true;
+
+    /// Overlay passes sit at the screen plane. A pass drawn after the
+    /// scene over a depth buffer that nothing writes to tests depth
+    /// against the clear value only, which is the same as not testing:
+    /// its draws are treated like draws with the depth test off (a title
+    /// logo or a 3D menu on a camera of its own).
+    bool stereoOverlayPasses = true;
+
     /// Option A, screen-space matrices: also patch, in any constant buffer,
     /// matrices that take this view's screen position (x*w, y*w, w, 1) to an
     /// orthogonally-scaled affine space, i.e. ScreenToTranslatedWorld times a

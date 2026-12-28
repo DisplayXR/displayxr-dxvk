@@ -165,4 +165,16 @@ namespace dxvk {
     const D3D11StereoViewCbEye&       prev,
           void*                       pDst);
 
+  /**
+   * \brief Depth (w) of the screen plane a patch shears a camera about
+   *
+   * \param [in] p32 The camera's projection term P[3][2]
+   * \param [in] eye Stereo parameters of the patch
+   * \returns The plane's w; 0 when the plane is not given as a reverse-Z
+   *    depth value (the patch then uses the explicit convergence)
+   */
+  float stereoViewCbPlane(
+          double                      p32,
+    const D3D11StereoViewCbEye&       eye);
+
 }

@@ -62,6 +62,10 @@ namespace dxvk {
     float dc = 0.0f;
     /// Plane mode: 0 = convergence, 1 = reverse-Z, 2 = forward-Z
     uint32_t mode = 0u;
+    /// Background draws (stage bit 3) come out no nearer than the depth
+    /// w_c / backRatio: the farthest of the scene that covers them.
+    /// 0 = off. The block is MaxSharedPushDataSize with this member.
+    float backRatio = 0.0f;
   };
 
   /// Offset of D3D11StereoPushData within the shared push data block

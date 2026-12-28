@@ -197,6 +197,16 @@ namespace dxvk {
       m_stereoEyeShear = valid && shear;
     }
 
+    /// Depth (w) of the screen plane the eye copies were sheared about,
+    /// 0 = unknown. Set when the copies are written.
+    void SetStereoEyeCopiesPlane(float plane) {
+      m_stereoEyePlane = plane;
+    }
+
+    float StereoEyeCopiesPlane() const {
+      return m_stereoEyeShear ? m_stereoEyePlane : 0.0f;
+    }
+
     /// The eye copies shear clip space (the generic vertex shift must stay off)
     bool StereoEyeCopiesShear() const {
       return m_stereoEyeShear;
@@ -286,6 +296,7 @@ namespace dxvk {
     std::array<Rc<DxvkBuffer>, 2> m_stereoEye = { };
     bool                          m_stereoEyeValid = false;
     bool                          m_stereoEyeShear = false;
+    float                         m_stereoEyePlane = 0.0f;
     Rc<DxvkBuffer>                m_stereoTwin;
     static inline std::atomic<bool> s_stereoTwinsExist = { false };
 

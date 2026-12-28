@@ -136,7 +136,8 @@ namespace dxvk {
      */
     void SetStereoPlane(
             float                       Dc,
-            uint32_t                    Mode);
+            uint32_t                    Mode,
+            float                       BackRatio = 0.0f);
 
     D3D10Multithread& GetMultithread() {
         return m_multithread;

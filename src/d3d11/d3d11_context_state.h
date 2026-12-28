@@ -312,6 +312,14 @@ namespace dxvk {
     bool          clearSeen = false;
     /// Depth value of the last clear
     float         clearValue = 0.0f;
+    /// Whether a draw wrote depth since the last clear
+    bool          writtenSinceClear = false;
+    /// Depth clears this frame, and in the frame before
+    uint32_t      clears = 0u;
+    uint32_t      clearsPrev = 0u;
+    /// Depth-writing draws this frame, and in the frame before
+    uint32_t      writes = 0u;
+    uint32_t      writesPrev = 0u;
   };
 
   /**

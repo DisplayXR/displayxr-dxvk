@@ -1865,6 +1865,16 @@ namespace dxvk {
   }
 
 
+  float stereoViewCbPlane(
+          double                      p32,
+    const D3D11StereoViewCbEye&       eye) {
+    if (eye.mode != 1u || !(eye.dc > 0.0f) || !(p32 > 0.0))
+      return 0.0f;
+
+    return float(planeDepth(p32, eye.mode, eye.convergence, eye.dc));
+  }
+
+
   bool stereoViewCbLastCamera(
           D3D11StereoViewCbCamera&    camera) {
     std::lock_guard<std::mutex> lock(g_camera.mutex);

@@ -222,6 +222,7 @@ namespace dxvk {
     struct StereoPlane {
       float    dc   = 0.0f;
       uint32_t mode = 0u;
+      float    backRatio = 0.0f;
     };
 
     using StereoClock = dxvk::high_resolution_clock;
@@ -242,6 +243,11 @@ namespace dxvk {
     uint32_t                  m_stereoAutoMode   = 0u;
     bool                      m_stereoAutoUsable = false;
     DxvkStereoAutoConvStats   m_stereoAutoStats  = { };
+
+    // Far end of the measured scene over its plane, in nearness (the
+    // 2nd percentile over the plane), followed with the plane's own
+    // time constant; 0 = unknown. Background draws stay behind it.
+    float                     m_stereoBackRatio  = 0.0f;
 
     // §0: no scene depth picked for this long = the fixed tier; also
     // the estimator's stale timeout

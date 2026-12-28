@@ -814,12 +814,33 @@ namespace dxvk {
 
     m_stereoParamsFromXr = sepFromXr;
 
+    // Where the scene the estimator measured ends, relative to its plane.
+    // Meaningful only while that plane is the one pushed.
+    float backRatio = 0.0f;
+
+    if (selection.source == StereoConvSource::Auto
+     && m_parent->GetOptions()->stereoBackgroundBehind
+     && m_stereoAutoStats.planeNearness > 0.0f
+     && m_stereoAutoStats.farNearness > 0.0f) {
+      float target = std::min(m_stereoAutoStats.farNearness / m_stereoAutoStats.planeNearness, 1.0f);
+      float tau = m_parent->GetOptions()->stereoAutoConvTau;
+
+      m_stereoBackRatio = m_stereoBackRatio > 0.0f && tau > 0.0f
+        ? target + (m_stereoBackRatio - target) * std::exp(-dt / tau)
+        : target;
+      backRatio = m_stereoBackRatio;
+    } else {
+      m_stereoBackRatio = 0.0f;
+    }
+
     if (!m_stereoPlanePushed
      || m_stereoPlane.dc != selection.dc
-     || m_stereoPlane.mode != selection.mode) {
-      pContext->SetStereoPlane(selection.dc, selection.mode);
+     || m_stereoPlane.mode != selection.mode
+     || m_stereoPlane.backRatio != backRatio) {
+      pContext->SetStereoPlane(selection.dc, selection.mode, backRatio);
       m_stereoPlane.dc = selection.dc;
       m_stereoPlane.mode = selection.mode;
+      m_stereoPlane.backRatio = backRatio;
       m_stereoPlanePushed = true;
     }
 

@@ -492,6 +492,15 @@ namespace dxvk {
 
     pBuffer->SetStereoEyeCopiesValid(ok, stereoViewCbProfileShears(profile));
 
+    // The plane the copies were sheared about, for the shift stage to
+    // bring the offset back to the depth value each vertex submits
+    { D3D11StereoViewCbCamera camera;
+      D3D11StereoViewCbEye eye = { params.sepL, params.sepY, params.mode, params.convergence, params.dc };
+
+      pBuffer->SetStereoEyeCopiesPlane(stereoViewCbLastCamera(camera)
+        ? stereoViewCbPlane(camera.p32, eye) : 0.0f);
+    }
+
     // First patch of each profile, then a running count every 4096 patches
     static std::array<uint32_t, 8> counts = { };
     uint32_t n = ++counts[std::min<uint32_t>(uint32_t(profile), counts.size() - 1u)];
@@ -1184,10 +1193,12 @@ namespace dxvk {
 
   void D3D11ImmediateContext::SetStereoPlane(
           float                       Dc,
-          uint32_t                    Mode) {
+          uint32_t                    Mode,
+          float                       BackRatio) {
     // Record-time copy for the per-eye geometry replay, see SetStereoParams
     m_stereoParams.dc = Dc;
     m_stereoParams.mode = Mode;
+    m_stereoParams.backRatio = BackRatio;
 
     EmitCs([
       cPushData = m_stereoParams
