@@ -323,6 +323,9 @@ namespace dxvk {
       }
     }
 
+    // Whatever this stage or emitStereoShift emits is stored in the
+    // on-disk shader cache: after a change here, raise the stage number
+    // in CacheVersion (dxvk_shader_cache.cpp).
     static void emitStereoLayer(
             dxbc_spv::ir::Builder&    builder,
             dxbc_spv::ir::SsaDef      ref,

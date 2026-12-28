@@ -73,6 +73,33 @@ namespace dxvk {
   };
 
 
+  /**
+   * \brief Stereo: where a per-object constant buffer puts its object
+   *
+   * Filled when a constant buffer upload starts with an affine
+   * object-to-world matrix followed by its inverse, while the camera's
+   * view matrix is known. \c atEye: the object's origin is the camera
+   * position (object-to-view translation zero within float noise).
+   * \c rM, \c rV: the 3x3 parts of the object and the view matrix, the
+   * object's with its scale divided out.
+   */
+  struct D3D11StereoObjectTag {
+    bool  valid = false;
+    bool  atEye = false;
+    float tOv   = 0.0f;
+    float tol   = 0.0f;
+    float rM[9] = { };
+    float rV[9] = { };
+    /// For the draw log: the first matrix as uploaded, and how far the
+    /// matrix after it is from being its inverse, in units of rounding
+    /// (negative: the buffer ends before it)
+    bool  seen    = false;
+    float tV[3]   = { };
+    float cam[3]  = { };
+    float raw[16] = { };
+    float inverseError = -1.0f;
+  };
+
   class D3D11Buffer : public D3D11DeviceChild<ID3D11Buffer> {
     static constexpr VkDeviceSize BufferSliceAlignment = 64;
   public:
@@ -207,6 +234,22 @@ namespace dxvk {
       return m_stereoEyeShear ? m_stereoEyePlane : 0.0f;
     }
 
+    /// Stereo: what the last upload of this constant buffer said about the
+    /// object it places, when it starts with an object-to-world matrix
+    /// followed by its inverse (see D3D11StereoObjectTag)
+    void SetStereoObjectTag(const D3D11StereoObjectTag& tag) {
+      m_stereoObject = tag;
+    }
+
+    void ClearStereoObjectTag() {
+      m_stereoObject.valid = false;
+      m_stereoObject.seen = false;
+    }
+
+    const D3D11StereoObjectTag& StereoObjectTag() const {
+      return m_stereoObject;
+    }
+
     /// The eye copies shear clip space (the generic vertex shift must stay off)
     bool StereoEyeCopiesShear() const {
       return m_stereoEyeShear;
@@ -297,6 +340,7 @@ namespace dxvk {
     bool                          m_stereoEyeValid = false;
     bool                          m_stereoEyeShear = false;
     float                         m_stereoEyePlane = 0.0f;
+    D3D11StereoObjectTag          m_stereoObject;
     Rc<DxvkBuffer>                m_stereoTwin;
     static inline std::atomic<bool> s_stereoTwinsExist = { false };
 

@@ -7,6 +7,14 @@
 
 namespace dxvk {
 
+  // The cache holds shaders as compiled, and for a vertex-type stage that
+  // includes the stereo shift stage the D3D11 front end adds
+  // (d3d11_shader.cpp, emitStereoShift and emitStereoLayer). A cache
+  // written by a build with an older stage would keep serving it: new
+  // stage bits are then pushed and never read. Raise the number whenever
+  // the emitted stage changes, so that such a cache is discarded.
+  static const std::string CacheVersion = std::string(DXVK_VERSION) + "+stereo-stage-2";
+
   DxvkShaderCache::Instance DxvkShaderCache::s_instance;
 
   DxvkShaderCache::DxvkShaderCache()
@@ -187,7 +195,7 @@ namespace dxvk {
 
     LutHeader header = { };
     header.magic = { 'D', 'X', 'V', 'K' };
-    header.versionString = DXVK_VERSION;
+    header.versionString = CacheVersion;
 
     if (!writeHeader(m_lutFile, header)) {
       Logger::warn(str::format("Failed to write cache header: ", path + m_filePaths.lutFile));
@@ -210,7 +218,7 @@ namespace dxvk {
       return false;
     }
 
-    if (header.versionString != DXVK_VERSION) {
+    if (header.versionString != CacheVersion) {
       Logger::warn(str::format("Cache was created with DXVK version ", header.versionString,
         ", but current version is ", DXVK_VERSION, ". Discarding old cache."));
       return false;

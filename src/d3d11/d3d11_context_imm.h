@@ -209,6 +209,16 @@ namespace dxvk {
     uint64_t m_stereoCbCalls = 0u;
     uint64_t m_stereoCbBytes = 0u;
     uint64_t m_stereoCbMatched = 0u;
+
+    // Stereo: the view matrix of the last camera a Unity per-frame buffer
+    // carried (column vectors, as stored), for the object tags
+    float    m_stereoViewMatrix[16] = { };
+    bool     m_stereoViewValid = false;
+
+    void TagStereoObject(
+            D3D11Buffer*                pBuffer,
+      const void*                       pData,
+            uint32_t                    Size);
     uint64_t m_stereoCbScanned = 0u;
     uint64_t m_stereoCbPartial = 0u;
     uint64_t m_stereoCbPartialDropped = 0u;

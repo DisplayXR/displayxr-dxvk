@@ -167,6 +167,10 @@ namespace dxvk {
     /// Layered replay: the attachments stay bound (two-layer views) and
     /// the eye is routed through bit 1 of the shift stage's push dword
     bool                              layered = false;
+    /// Diagnostic: leave the draw out
+    bool                              diagSkip = false;
+    /// Diagnostic: log what bind() pushes for this draw
+    bool                              diagLog = false;
     /// Push dword value of the shift stage to restore after a replay
     uint32_t                          restoreStageData = 1u;
     /// Whether the shift stage reads a substituted view buffer, in which
@@ -1083,6 +1087,34 @@ namespace dxvk {
     // non-writing scene draws without stencil take the clip shift
     // instead of their sheared view buffer
     bool                        m_stereoDiagClipDraw = false;
+
+    // Meshes seen with their origin at the camera position, by vertex
+    // shader and vertex buffer: the matrices of the first sight, and what
+    // the camera's turning has shown since (0 = nothing yet, 1 = fixed in
+    // the world: a sky, 2 = fixed in the view)
+    struct StereoCentredMesh {
+      const void* vs      = nullptr;
+      const void* vb      = nullptr;
+      float       refM[9] = { };
+      float       refV[9] = { };
+      uint32_t    state   = 0u;
+    };
+
+    std::array<StereoCentredMesh, 16>  m_stereoCentred = { };
+    uint32_t                           m_stereoCentredCount = 0u;
+
+    bool StereoCentredIsSky(
+      const D3D11StereoObjectTag&       Tag,
+            float*                      Deltas);
+    // Diagnostic, DXVK_STEREO_LAYER_MUTE=bits: once the frame holds its
+    // full set of eye-offset draws, step n draws every such draw whose
+    // index in the frame has bit n set without an eye offset
+    uint32_t                    m_stereoGeoIndex = 0u;
+    uint32_t                    m_stereoGeoCount = 0u;
+    int32_t                     m_stereoDiagBit = -1;
+    int32_t                     m_stereoDiagVsStep = -1;
+    int32_t                     m_stereoDiagBitStep = -2;
+    uint64_t                    m_stereoDiagBitStart = 0u;
     uint32_t                    m_stereoLayerLastKind = ~0u;
     // Diagnostic, DXVK_STEREO_LAYER_MUTE=funcs: non-writing draws of the
     // scene pass with this depth function are treated as background
@@ -2000,6 +2032,10 @@ namespace dxvk {
 
       if (!GetStereoDrawReplayState(state, ElementCount))
         return false;
+
+      // Diagnostic (DXVK_STEREO_LAYER_MUTE=vs): the draw is left out
+      if (unlikely(state.diagSkip))
+        return true;
 
       EmitStereoReplay(std::move(state), std::move(command));
       return true;

@@ -295,6 +295,18 @@ namespace dxvk {
     /// that could be measured.
     bool stereoUntestedSceneDraws = false;
 
+    /// A mesh whose origin is at the camera position while its
+    /// orientation stays fixed in the world (a sky dome that travels with
+    /// the camera) shows no parallax when the camera moves, which is what
+    /// infinitely far means: it gets the eye offset of infinity, and its
+    /// radius is not taken as a distance. A mesh at the camera that is
+    /// fixed in the view (arms, a cockpit) keeps its own offsets, and so
+    /// does one for which the two cannot be told apart yet (the camera has
+    /// not turned). Read from the engine's per-object buffer, so it works
+    /// where the view buffer profile gives the camera's view matrix (the
+    /// Unity built-in per-frame buffer); elsewhere nothing changes.
+    bool stereoCameraCentred = true;
+
     /// Option A, screen-space matrices: also patch, in any constant buffer,
     /// matrices that take this view's screen position (x*w, y*w, w, 1) to an
     /// orthogonally-scaled affine space, i.e. ScreenToTranslatedWorld times a
