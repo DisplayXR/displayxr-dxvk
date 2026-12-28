@@ -284,6 +284,17 @@ namespace dxvk {
     /// plane and strength, whatever w its vertices carry.
     bool stereoFarPinnedAtInfinity = true;
 
+    /// Draws inside the scene pass whose depth test passes always and
+    /// that write no depth: the depth buffer does not place them. One
+    /// whose colour the scene masks (a blend factor of destination alpha,
+    /// or a depth texture bound to its pixel shader) is behind everything
+    /// in the scene and gets the eye offset of infinity; one that nothing
+    /// masks is drawn over the scene and stays at the screen plane.
+    /// Off by default: on the one title it was run on, the draws it
+    /// catches are passes of a deferred renderer, and it changed nothing
+    /// that could be measured.
+    bool stereoUntestedSceneDraws = false;
+
     /// Option A, screen-space matrices: also patch, in any constant buffer,
     /// matrices that take this view's screen position (x*w, y*w, w, 1) to an
     /// orthogonally-scaled affine space, i.e. ScreenToTranslatedWorld times a

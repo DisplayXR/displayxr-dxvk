@@ -2,12 +2,14 @@
 
 #include "dxvk_format.h"
 
+#include "../util/util_env.h"
 #include "../util/util_time.h"
 #include "../util/log/log.h"
 
 #include <dxvk_stereo_depth_reduce.h>
 
 #include <algorithm>
+#include <fstream>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -499,6 +501,8 @@ namespace dxvk {
     m_weighted.clear();
     double total = 0.0;
 
+    float blockTexels = std::max(1.0f, float(m_depthWidth / GridWidth) * float(m_depthHeight / GridHeight));
+
     for (uint32_t y = 0; y < GridHeight; y++) {
       for (uint32_t x = 0; x < GridWidth; x++) {
         const Block& b = blocks[y * GridWidth + x];
@@ -510,6 +514,10 @@ namespace dxvk {
         float u = (float(x) + 0.5f - 0.5f * float(GridWidth))  / (0.5f * float(GridWidth));
         float v = (float(y) + 0.5f - 0.5f * float(GridHeight)) / (0.5f * float(GridHeight));
         float w = (1.0f - 0.5f * u * u) * (1.0f - 0.5f * v * v);
+
+        // A block that is partly sky votes with the share of it that is
+        // scene: texels at the cleared depth are no surface
+        w *= std::min(float(b.validCount) / blockTexels, 1.0f);
 
         m_weighted.push_back({ b.meanNearness, w });
         total += double(w);
@@ -567,6 +575,23 @@ namespace dxvk {
     if (!(qPlane > 0.0f)) {
       f.held += 1u;
       return;
+    }
+
+    // Diagnostic, DXVK_STEREO_DEPTH_DUMP=<file>: the statistic's input,
+    // one line per block, rewritten every 16th measurement
+    { static const std::string dumpPath = env::getEnvVar("DXVK_STEREO_DEPTH_DUMP");
+
+      if (unlikely(!dumpPath.empty()) && !(f.measurements % 16u)) {
+        std::ofstream file(dumpPath, std::ios::trunc);
+        file << "plane " << qPlane << " near " << m_nearQ << " far " << m_farQ
+             << " grid " << GridWidth << " " << GridHeight
+             << " depth " << m_depthWidth << " " << m_depthHeight << "\n";
+
+        for (uint32_t i = 0; i < BlockCount; i++) {
+          const Block& b = blocks[i];
+          file << b.meanNearness << " " << b.maxNearness << " " << b.validCount << "\n";
+        }
+      }
     }
 
     float distance = 1.0f / qPlane;

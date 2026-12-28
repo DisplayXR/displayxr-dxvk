@@ -1070,6 +1070,19 @@ namespace dxvk {
     // The draw being recorded submits the far depth value for every
     // pixel: its viewport's depth range is the scene depth's clear value
     bool                        m_stereoDrawInfinity = false;
+    // The draw being recorded is in the scene pass with the depth test
+    // passing always and no depth write: 1 = its colour is masked by what
+    // the scene left (destination alpha, or it reads a depth texture),
+    // 2 = nothing masks it; 0 = not such a draw
+    uint32_t                    m_stereoDrawUntested = 0u;
+    // Layer log: one frame in 240 prints every non-writing draw of a
+    // tracked depth buffer with its state and the eye offset path
+    bool                        m_stereoLayerDetail = false;
+    std::string                 m_stereoLayerNote;
+    // Diagnostic, DXVK_STEREO_LAYER_MUTE=clip: additive, depth-tested,
+    // non-writing scene draws without stencil take the clip shift
+    // instead of their sheared view buffer
+    bool                        m_stereoDiagClipDraw = false;
     uint32_t                    m_stereoLayerLastKind = ~0u;
     // Diagnostic, DXVK_STEREO_LAYER_MUTE=funcs: non-writing draws of the
     // scene pass with this depth function are treated as background
@@ -1159,11 +1172,72 @@ namespace dxvk {
      * default depth-stencil state) increments the bound texture's
      * counters, with the depth function as Z convention evidence.
      */
+    /**
+     * \brief Whether the scene masks the colour of the current draw
+     *
+     * True when the blend state weighs the draw's colour with the
+     * destination alpha, or when the pixel shader has a depth texture
+     * bound: both are masks only the scene pass before it can have made.
+     */
+    bool StereoDrawMaskedByScene(std::string* what) {
+      bool masked = false;
+      auto cbState = m_state.om.cbState.ptr();
+
+      if (cbState) {
+        const auto& rt = cbState->Desc().RenderTarget[0];
+
+        auto usesDstAlpha = [] (D3D11_BLEND f) {
+          return f == D3D11_BLEND_DEST_ALPHA
+              || f == D3D11_BLEND_INV_DEST_ALPHA
+              || f == D3D11_BLEND_SRC_ALPHA_SAT;
+        };
+
+        if (rt.BlendEnable && (usesDstAlpha(rt.SrcBlend) || usesDstAlpha(rt.DestBlend)))
+          masked = true;
+
+        if (what) {
+          *what = str::format("blend ", rt.BlendEnable ? 1 : 0,
+            " c ", uint32_t(rt.SrcBlend), "/", uint32_t(rt.DestBlend), "/", uint32_t(rt.BlendOp),
+            " a ", uint32_t(rt.SrcBlendAlpha), "/", uint32_t(rt.DestBlendAlpha), "/", uint32_t(rt.BlendOpAlpha),
+            " mask ", uint32_t(rt.RenderTargetWriteMask));
+        }
+      } else if (what) {
+        *what = "blend default";
+      }
+
+      const auto& srvs = m_state.srv[D3D11ShaderType::ePixel];
+
+      for (uint32_t i = 0; i < srvs.maxCount; i++) {
+        auto view = srvs.views[i].ptr();
+
+        if (!view)
+          continue;
+
+        bool depth = view->GetViewInfo().BindFlags & D3D11_BIND_DEPTH_STENCIL;
+        masked |= depth;
+
+        if (what) {
+          D3D11_SHADER_RESOURCE_VIEW_DESC1 desc = { };
+          view->GetDesc1(&desc);
+          *what += str::format(" srv", i, ":f", uint32_t(desc.Format),
+            "/b", view->GetViewInfo().BindFlags, depth ? "(depth)" : "");
+        }
+      }
+
+      return masked;
+    }
+
     void TrackSceneDepthDraw() {
       if constexpr (!IsDeferred) {
         m_stereoDrawBackground = false;
         m_stereoDrawOverlay = false;
         m_stereoDrawInfinity = false;
+        m_stereoDrawUntested = 0u;
+
+        if (unlikely(m_stereoLayerDetail))
+          m_stereoLayerNote.clear();
+
+        m_stereoDiagClipDraw = false;
 
         if (unlikely(m_stereoLayerLog)) {
           auto dsState = m_state.om.dsState.ptr();
@@ -1239,6 +1313,13 @@ namespace dxvk {
             m_stereoDrawBackground = !entry.writtenSinceClear
               && entry.clears != 0u
               && entry.clears == entry.clearsPrev;
+
+            // The depth test passes always and nothing is written: the
+            // depth buffer does not place this draw. What hides it behind
+            // the scene, if anything, is a mask the scene produced.
+            if (dsState->Desc().DepthFunc == D3D11_COMPARISON_ALWAYS) {
+              m_stereoDrawUntested = StereoDrawMaskedByScene(nullptr) ? 1u : 2u;
+            }
           } else if (m_sceneDepthPick.image != nullptr
                   && entry.clears != 0u
                   && !entry.writes
@@ -1249,6 +1330,31 @@ namespace dxvk {
             // scene an overlay.
             m_stereoDrawBackground = !m_stereoPickDrawn;
             m_stereoDrawOverlay = m_stereoPickDrawn;
+          }
+
+          if (unlikely(m_stereoLayerDetail) && dsState
+           && dsState->Desc().DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO) {
+            std::string what;
+            bool masked = StereoDrawMaskedByScene(&what);
+            const D3D11_VIEWPORT& vp = m_state.rs.viewports[0];
+
+            m_stereoLayerNote = str::format("run", m_stereoLayerRun, isPick ? " scene" : " other",
+              " func", uint32_t(dsState->Desc().DepthFunc),
+              " stencil ", dsState->Desc().StencilEnable ? 1 : 0,
+              "/", uint32_t(dsState->Desc().FrontFace.StencilFunc), "/", m_state.om.stencilRef,
+              " range ", vp.MinDepth, "..", vp.MaxDepth, " ", what, masked ? " [mask]" : "");
+          }
+
+          if (unlikely(m_stereoLayerLog) && isPick && dsState
+           && dsState->Desc().DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ZERO
+           && dsState->Desc().DepthFunc != D3D11_COMPARISON_ALWAYS
+           && !dsState->Desc().StencilEnable) {
+            auto cb = m_state.om.cbState.ptr();
+
+            m_stereoDiagClipDraw = cb
+              && cb->Desc().RenderTarget[0].BlendEnable
+              && cb->Desc().RenderTarget[0].SrcBlend == D3D11_BLEND_ONE
+              && cb->Desc().RenderTarget[0].DestBlend == D3D11_BLEND_ONE;
           }
 
           if (unlikely(m_stereoDiagRun >= 0)) {

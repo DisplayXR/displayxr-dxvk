@@ -103,6 +103,7 @@ namespace dxvk {
     this->stereoBackgroundBehind  = config.getOption<bool>("d3d11.stereoBackgroundBehind", true);
     this->stereoOverlayPasses     = config.getOption<bool>("d3d11.stereoOverlayPasses", true);
     this->stereoFarPinnedAtInfinity = config.getOption<bool>("d3d11.stereoFarPinnedAtInfinity", true);
+    this->stereoUntestedSceneDraws = config.getOption<bool>("d3d11.stereoUntestedSceneDraws", false);
     this->stereoViewCbScreen    = config.getOption<bool>("d3d11.stereoViewCbScreen", true);
     this->stereoViewCbScreenSpot = config.getOption<bool>("d3d11.stereoViewCbScreenSpot", true);
     this->stereoViewCbStructure = config.getOption<bool>("d3d11.stereoViewCbStructure", false);

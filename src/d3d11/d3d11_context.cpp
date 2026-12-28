@@ -4217,6 +4217,8 @@ namespace dxvk {
       if (unlikely(layerLog)) {
         StereoLayerEvent(std::string());
 
+        m_stereoLayerDetail = (m_stereoLayerFrame % 240u) == 1u;
+
         if (!(m_stereoLayerFrame++ % 240u)) {
           Logger::info(str::format("D3D11: stereo: frame layers (draws: depth-tested writing + not writing [of those blended] / untested / no scene depth):",
             m_stereoLayerLine.empty() ? std::string(" none") : m_stereoLayerLine,
@@ -4524,6 +4526,11 @@ namespace dxvk {
     bool overlay = geometry && m_stereoDrawOverlay
       && m_parent->GetOptions()->stereoOverlayPasses;
 
+    // Drawn over the scene with nothing to hide it: an overlay as well
+    if (geometry && m_stereoDrawUntested == 2u
+     && m_parent->GetOptions()->stereoUntestedSceneDraws)
+      overlay = true;
+
     if (unlikely(m_stereoLayerLog) && overlay)
       m_stereoLayerPaths[4] += 1u;
 
@@ -4536,6 +4543,18 @@ namespace dxvk {
       for (auto& sub : State.cbSubs) {
         if (sub.shear)
           sub.eyes[1] = sub.eyes[0] = sub.restore;
+      }
+    }
+
+    { static const bool diagClip = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "clip";
+
+      if (unlikely(diagClip) && geometry && m_stereoDiagClipDraw) {
+        for (auto& sub : State.cbSubs) {
+          if (sub.shear) {
+            sub.eyes[1] = sub.eyes[0] = sub.restore;
+            sub.shear = false;
+          }
+        }
       }
     }
 
@@ -4567,11 +4586,27 @@ namespace dxvk {
     State.infinity = geometry && m_stereoDrawInfinity
       && m_parent->GetOptions()->stereoFarPinnedAtInfinity;
 
+    // A masked draw is behind everything in the scene, by the game's own
+    // mask: the offset of infinity. (An unmasked one became an overlay
+    // above.) Its clip w is no distance, so it is not used.
+    if (geometry && m_stereoDrawUntested == 1u
+     && m_parent->GetOptions()->stereoUntestedSceneDraws)
+      State.infinity = true;
+
     if (State.infinity)
       State.background = false;
 
     if (unlikely(m_stereoLayerLog) && State.infinity)
       m_stereoLayerPaths[5] += 1u;
+
+    if (unlikely(m_stereoLayerDetail) && !m_stereoLayerNote.empty()) {
+      Logger::info(str::format("D3D11: stereo: draw ", m_stereoLayerNote,
+        " -> ", !geometry ? (overlay ? "overlay" : "screen-space")
+              : State.infinity ? "infinity"
+              : State.background ? "background floor"
+              : State.cbShiftStage ? (State.cbPlane > 0.0f ? "view buffer + depth" : "view buffer") : "clip shift"));
+      m_stereoLayerNote.clear();
+    }
 
     if (unlikely(m_stereoLayerLog) && geometry) {
       m_stereoLayerPaths[State.cbShiftStage ? (State.cbPlane > 0.0f ? 1u : 2u) : 0u] += 1u;
