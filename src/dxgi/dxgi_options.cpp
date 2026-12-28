@@ -1,5 +1,7 @@
 #include "dxgi_options.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace dxvk {
@@ -154,6 +156,23 @@ namespace dxvk {
   }
 
 
+  bool DxgiOptions::GetDisplayModeLimit(
+          UINT                  DesktopWidth,
+          UINT                  DesktopHeight,
+          UINT*                 pMaxWidth,
+          UINT*                 pMaxHeight) const {
+    *pMaxWidth  = 0u;
+    *pMaxHeight = 0u;
+
+    if (!(stereoXrDisplayModeScale > 0.0f) || !DesktopWidth || !DesktopHeight)
+      return false;
+
+    *pMaxWidth  = std::max(1u, UINT(float(DesktopWidth)  * stereoXrDisplayModeScale + 0.5f));
+    *pMaxHeight = std::max(1u, UINT(float(DesktopHeight) * stereoXrDisplayModeScale + 0.5f));
+    return true;
+  }
+
+
   DxgiOptions::DxgiOptions(const Config& config) {
     // Fetch these as a string representing a hexadecimal number and parse it.
     this->customVendorId = parsePciId(config.getOption<std::string>("dxgi.customVendorId"));
@@ -168,6 +187,20 @@ namespace dxvk {
                              config.getOption<int32_t>("dxgi.maxFrameRate", 0));
     this->syncInterval     = config.getOption<int32_t>("dxgi.syncInterval", -1);
     this->forceRefreshRate = config.getOption<int32_t>("dxgi.forceRefreshRate", 0u);
+
+    // Stereo fork: a d3d11.* name like the other XR output options, see the header
+    this->stereoXrDisplayModeScale = config.getOption<float>("d3d11.stereoXrDisplayModeScale", 0.0f);
+
+    std::string modeScaleEnv = env::getEnvVar("DXVK_STEREO_XR_DISPLAY_MODE_SCALE");
+
+    if (!modeScaleEnv.empty())
+      this->stereoXrDisplayModeScale = float(std::atof(modeScaleEnv.c_str()));
+
+    if (!(this->stereoXrDisplayModeScale > 0.0f && this->stereoXrDisplayModeScale < 1.0f))
+      this->stereoXrDisplayModeScale = 0.0f;
+    else
+      Logger::info(str::format("DXGI: stereo: display modes above ", this->stereoXrDisplayModeScale,
+        " of the desktop size are not listed, the display stays in its desktop mode (d3d11.stereoXrDisplayModeScale)"));
 
     // We don't support dcomp swapchains and some games may rely on them failing on creation
     this->enableDummyCompositionSwapchain = config.getOption<bool>("dxgi.enableDummyCompositionSwapchain", false);

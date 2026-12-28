@@ -970,7 +970,7 @@ namespace dxvk {
     // First mention of a format wins, so the order below is the preference
     auto add = [&plans] (DXGI_FORMAT format, DxvkStereoXrTransfer transfer, bool declaredSrgb, const char* fallbackReason) {
       for (const auto& plan : plans) {
-        if (plan.format == int64_t(format))
+        if (plan.format == int64_t(format) && plan.transfer == transfer)
           return;
       }
 

@@ -313,8 +313,35 @@ namespace dxvk {
     uint32_t dstModeId = 0;
     
     std::vector<DXGI_MODE_DESC1> modeList;
+
+    // Stereo fork: with d3d11.stereoXrDisplayModeScale, modes above the
+    // per-view size (desktop mode x scale) are not listed, so that a game
+    // which offers or picks its resolution from this list stays at or
+    // below it. If that would leave no mode, the list is not limited.
+    UINT maxWidth = 0u, maxHeight = 0u;
+    wsi::WsiMode desktopMode = { };
+
+    if (m_factory->GetOptions()->stereoXrDisplayModeScale > 0.0f
+     && wsi::getDesktopDisplayMode(m_monitor, &desktopMode)
+     && m_factory->GetOptions()->GetDisplayModeLimit(desktopMode.width, desktopMode.height, &maxWidth, &maxHeight)) {
+      bool fits = false;
+      uint32_t probeId = 0u;
+
+      while (!fits && wsi::getDisplayMode(m_monitor, probeId++, &devMode)) {
+        fits = devMode.width <= maxWidth && devMode.height <= maxHeight
+            && devMode.bitsPerPixel == GetMonitorFormatBpp(EnumFormat)
+            && (!devMode.interlaced || (Flags & DXGI_ENUM_MODES_INTERLACED));
+      }
+
+      if (!fits)
+        maxWidth = maxHeight = 0u;
+    }
     
     while (wsi::getDisplayMode(m_monitor, srcModeId++, &devMode)) {
+      // Stereo fork: see above
+      if (maxWidth && (devMode.width > maxWidth || devMode.height > maxHeight))
+        continue;
+
       // Only enumerate interlaced modes if requested.
       if (devMode.interlaced && !(Flags & DXGI_ENUM_MODES_INTERLACED))
         continue;

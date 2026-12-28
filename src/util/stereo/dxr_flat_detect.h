@@ -2,7 +2,8 @@
 /*!
  * @file
  * @brief  Flat-picture detector for stereo pairs: do the two eyes show one flat
- *         picture (identical, or identical up to a single horizontal shift)?
+ *         picture (identical, or identical up to a single horizontal shift),
+ *         depth, or too little to tell?
  *
  * Shared by every stereo path that switches the display to 2D while the eyes
  * show a flat picture (menus, loading screens, a stereo effect switched off).
@@ -19,19 +20,71 @@
  *     dxr_flat_grid_from_rgba8 is the CPU reference of the sampling (8 x 16
  *     point samples per cell, at the cell's sub-grid centres) and what the
  *     offline test runs on captures.
- *  2. The MEASURE (dxr_flat_measure): the mean absolute difference between the
+ *  2. The MEASURE (dxr_flat_measure). The mean absolute difference between the
  *     left eye and the right eye shifted by s cells (linear interpolation for
- *     fractional s; only the overlap counts), searched over whole cells up to
- *     1/5 of the eye's width and then refined in 1/8 cells around the best.
- *     Flat = nearly identical unshifted, or a shift that explains the whole
- *     difference: best < residual_max AND best < residual_ratio * unshifted.
- *     Measured: a flat menu at a fixed depth leaves about 1.1 after the best
- *     shift (sampling noise); real stereo stays far above 3. The ratio guards
- *     low-contrast 3D scenes, where everything is small.
- *  3. The HYSTERESIS (dxr_flat_update): 2D after enter_probes consecutive flat
- *     probes (about half a second at ten probes a second), 3D again on the
- *     leave_probes-th consecutive probe that sees depth, so a scene cut never
- *     flickers the lens.
+ *     fractional s; only the overlap counts) is searched over whole cells up
+ *     to 1/5 of the eye's width and then refined in 1/8 cells around the best.
+ *     What is left after the best shift (the RESIDUAL) is then judged against
+ *     the picture's own detail, not against a fixed luma step:
+ *
+ *       - TEXTURE is the mean horizontal luma step between neighbouring cells
+ *         (both eyes averaged). It is what a sub-cell misalignment costs, so
+ *         residual / texture does not scale with brightness or contrast the
+ *         way the residual alone does.
+ *       - The grid is cut into DXR_FLAT_BLOCK_X x DXR_FLAT_BLOCK_Y cell blocks
+ *         (16 x 6 of them). A block is INFORMATIVE when its texture reaches
+ *         block_texture_min, and MISMATCHED when it is informative and its
+ *         residual reaches block_ratio times its texture.
+ *       - NORMALISED = residual / texture summed over the informative blocks.
+ *
+ *     Three outcomes (DXR_FLAT_VERDICT_*):
+ *
+ *       NONE   fewer than min_blocks informative blocks: a black, uniform or
+ *              nearly uniform picture (fades, loading screens). Either answer
+ *              would be a guess, so the caller keeps the state it has.
+ *       DEPTH  normalised >= depth_min, or at least depth_block_frac of the
+ *              informative blocks (and at least two) mismatched. The block
+ *              rule catches a near object in front of a flat backdrop, which
+ *              a whole-picture mean dilutes.
+ *       FLAT   normalised < flat_max and at most flat_block_frac of the
+ *              informative blocks mismatched: identical eyes, or one picture
+ *              seated at one depth (a single shift explains everything).
+ *       In between (normalised in [flat_max, depth_min), or a few mismatched
+ *       blocks) the verdict is NONE: the gap is the measure's own hysteresis.
+ *
+ *     Why not absolute luma (the rule until now: flat when the unshifted
+ *     difference < 3.0, or the residual < 3.0 and < 0.3 of the unshifted):
+ *     a dark picture has small differences whatever it shows. Measured on a
+ *     dark D3D11 title with an engine-drawn pair (1332010; half-size captures,
+ *     luma 0..255; "old" is that rule):
+ *
+ *                                   luma unshifted residual normalised mismatched  old
+ *       gameplay, real pair          21     3.80     3.18     1.69     51 of 68  depth
+ *       start menu, 3D backdrop       8     1.09     0.88     1.40     10 of 19  FLAT (wrong)
+ *       pause menu on a blurred pair 10     1.37     1.37     0.96     21 of 35  FLAT (wrong)
+ *       2D frame, identical eyes     10     0.00     0.00     0.00      0 of 62  flat
+ *
+ *     and live the lens went 2D on 2.6 / 1.8, 2.9 / 2.2 and 1.6 / 1.5
+ *     (unshifted / residual) with a real pair on screen, 3D again on 3.0 / 2.1.
+ *     The same eyes made flat (one eye copied to the other and shifted by 1 to
+ *     45 pixels) measure normalised 0.00 - 0.38 with no mismatched block, and
+ *     the real pairs at half and at a quarter of their brightness still read
+ *     depth or, once, no verdict. So flat_max = 0.5 and depth_min = 0.8 sit
+ *     between the two groups (up to 0.38, and 0.96 - 1.69), each with margin.
+ *     A zero-mean normalised cross-correlation of the grids was measured too
+ *     and separates worse: it is carried by the large shapes, which the two
+ *     eyes share whatever the depth (real pairs 0.91 - 0.96 at the best
+ *     shift, flat ones 0.986 - 1.0).
+ *     block_texture_min = 0.6 keeps 8-bit rounding and film grain out: a
+ *     uniform picture with independent noise of 4 levels per pixel in each
+ *     eye has no informative block at all (its cells step by 0.2 - 0.4).
+ *  3. The HYSTERESIS (dxr_flat_update): 2D after enter_probes flat probes
+ *     (about half a second at ten probes a second), 3D again on the
+ *     leave_probes-th probe that sees depth. Leaving is the fast direction on
+ *     purpose: a 3D picture shown in 2D loses its depth, a flat one shown in
+ *     3D looks the same. A NONE probe changes nothing and breaks no streak (a
+ *     fade inside a menu does not restart the count), but hold_probes of them
+ *     in a row drop both streaks: after a long blank the evidence is stale.
  */
 #pragma once
 
@@ -43,27 +96,46 @@
 #define DXR_FLAT_CELLS (DXR_FLAT_GRID_X * DXR_FLAT_GRID_Y)
 #define DXR_FLAT_SAMPLES_X 8u  //!< point samples per cell, horizontally
 #define DXR_FLAT_SAMPLES_Y 16u //!< point samples per cell, vertically
+#define DXR_FLAT_BLOCK_X 16u   //!< cells per block, horizontally
+#define DXR_FLAT_BLOCK_Y 4u    //!< cells per block, vertically
+#define DXR_FLAT_BLOCKS_X (DXR_FLAT_GRID_X / DXR_FLAT_BLOCK_X)
+#define DXR_FLAT_BLOCKS_Y (DXR_FLAT_GRID_Y / DXR_FLAT_BLOCK_Y)
+#define DXR_FLAT_BLOCKS (DXR_FLAT_BLOCKS_X * DXR_FLAT_BLOCKS_Y)
+
+#define DXR_FLAT_VERDICT_DEPTH 0 //!< the eyes show depth
+#define DXR_FLAT_VERDICT_FLAT 1  //!< the eyes show one flat picture
+#define DXR_FLAT_VERDICT_NONE 2  //!< not enough in the picture to tell: keep the current state
 
 struct dxr_flat_params
 {
-	double unshifted_max;  //!< eyes this close unshifted are flat outright (luma 0..255)
-	double residual_max;   //!< the best shift must leave less than this ...
-	double residual_ratio; //!< ... and less than this fraction of the unshifted difference
-	double max_shift_frac; //!< widest shift searched, as a fraction of the eye's width
-	uint32_t enter_probes; //!< consecutive flat probes before 2D
-	uint32_t leave_probes; //!< consecutive depth probes before 3D again
+	double block_texture_min; //!< a block with less texture than this says nothing (luma 0..255 per cell step)
+	double block_ratio;       //!< an informative block is mismatched from this residual / texture on
+	uint32_t min_blocks;      //!< fewer informative blocks than this: no verdict
+	double flat_max;          //!< flat below this normalised residual ...
+	double flat_block_frac;   //!< ... with at most this fraction of the informative blocks mismatched
+	double depth_min;         //!< depth from this normalised residual on ...
+	double depth_block_frac;  //!< ... or from this fraction of the informative blocks mismatched (two at least)
+	double max_shift_frac;    //!< widest shift searched, as a fraction of the eye's width
+	uint32_t enter_probes;    //!< flat probes before 2D
+	uint32_t leave_probes;    //!< depth probes before 3D again
+	uint32_t hold_probes;     //!< this many probes without a verdict in a row drop both streaks
 };
 
 static inline struct dxr_flat_params
 dxr_flat_params_default(void)
 {
 	struct dxr_flat_params p;
-	p.unshifted_max = 3.0;
-	p.residual_max = 3.0;
-	p.residual_ratio = 0.3;
+	p.block_texture_min = 0.6;
+	p.block_ratio = 1.0;
+	p.min_blocks = 8;
+	p.flat_max = 0.5;
+	p.flat_block_frac = 0.04;
+	p.depth_min = 0.8;
+	p.depth_block_frac = 0.10;
 	p.max_shift_frac = 0.2;
 	p.enter_probes = 5;
 	p.leave_probes = 2;
+	p.hold_probes = 20;
 	return p;
 }
 
@@ -150,13 +222,86 @@ dxr_flat_eye_difference(const float *left, const float *right, double shift)
 
 struct dxr_flat_measurement
 {
-	int flat;          //!< the verdict
+	int flat;          //!< 1 when verdict is DXR_FLAT_VERDICT_FLAT (for callers with two outcomes)
+	int verdict;       //!< DXR_FLAT_VERDICT_*
 	double unshifted;  //!< difference at shift 0
-	double best;       //!< smallest difference found
+	double best;       //!< smallest difference found (the residual over the whole grid)
 	double best_shift; //!< where (cells; right eye content sits best_shift cells left of the left eye's)
+	double texture;    //!< mean horizontal cell step in the informative blocks (0 without any)
+	double normalised; //!< residual / texture over the informative blocks (0 without any)
+	uint32_t blocks_informative; //!< blocks with enough texture to judge
+	uint32_t blocks_mismatched;  //!< of those, blocks the best shift does not explain
 };
 
-//! Measure one probe: are the two eye grids one flat picture?
+/*!
+ * The block statistics of one probe at @p shift: fills texture, normalised and
+ * the two block counts of @p m. A cell counts when it and its right neighbour
+ * both lie in the overlap; a block counts when half of its cells do.
+ */
+static inline void
+dxr_flat_block_stats(const float *left,
+                     const float *right,
+                     double shift,
+                     const struct dxr_flat_params *p,
+                     struct dxr_flat_measurement *m)
+{
+	double resid[DXR_FLAT_BLOCKS], tex[DXR_FLAT_BLOCKS];
+	uint32_t count[DXR_FLAT_BLOCKS];
+	for (uint32_t i = 0; i < DXR_FLAT_BLOCKS; i++) {
+		resid[i] = tex[i] = 0.0;
+		count[i] = 0;
+	}
+	for (uint32_t y = 0; y < DXR_FLAT_GRID_Y; y++) {
+		const float *l = left + (size_t)y * DXR_FLAT_GRID_X;
+		const float *r = right + (size_t)y * DXR_FLAT_GRID_X;
+		const uint32_t brow = (y / DXR_FLAT_BLOCK_Y) * DXR_FLAT_BLOCKS_X;
+		int have_prev = 0;
+		double prev = 0.0; // the shifted right eye at x - 1
+		for (uint32_t x = 0; x < DXR_FLAT_GRID_X; x++) {
+			const double rx = (double)x - shift;
+			if (rx < 0.0 || rx > DXR_FLAT_GRID_X - 1.0) {
+				have_prev = 0;
+				continue;
+			}
+			const uint32_t x0 = (uint32_t)rx;
+			const uint32_t x1 = x0 + 1 < DXR_FLAT_GRID_X ? x0 + 1 : x0;
+			const double t = rx - x0;
+			const double v = r[x0] * (1.0 - t) + r[x1] * t;
+			if (have_prev) {
+				// The pair of cells (x - 1, x): residual at x - 1, step from x - 1 to x.
+				const double d = (double)l[x - 1] - prev;
+				const double gl = (double)l[x] - (double)l[x - 1];
+				const double gr = v - prev;
+				const uint32_t b = brow + (x - 1) / DXR_FLAT_BLOCK_X;
+				resid[b] += d < 0.0 ? -d : d;
+				tex[b] += 0.5 * ((gl < 0.0 ? -gl : gl) + (gr < 0.0 ? -gr : gr));
+				count[b]++;
+			}
+			prev = v;
+			have_prev = 1;
+		}
+	}
+	double resid_sum = 0.0, tex_sum = 0.0;
+	uint32_t cells = 0;
+	m->blocks_informative = 0;
+	m->blocks_mismatched = 0;
+	for (uint32_t i = 0; i < DXR_FLAT_BLOCKS; i++) {
+		if (count[i] < DXR_FLAT_BLOCK_X * DXR_FLAT_BLOCK_Y / 2u || tex[i] < p->block_texture_min * count[i]) {
+			continue;
+		}
+		m->blocks_informative++;
+		if (resid[i] >= p->block_ratio * tex[i]) {
+			m->blocks_mismatched++;
+		}
+		resid_sum += resid[i];
+		tex_sum += tex[i];
+		cells += count[i];
+	}
+	m->texture = cells > 0 ? tex_sum / cells : 0.0;
+	m->normalised = tex_sum > 0.0 ? resid_sum / tex_sum : 0.0;
+}
+
+//! Measure one probe: do the two eye grids show one flat picture, depth, or too little to tell?
 static inline struct dxr_flat_measurement
 dxr_flat_measure(const float *left, const float *right, const struct dxr_flat_params *p)
 {
@@ -181,26 +326,50 @@ dxr_flat_measure(const float *left, const float *right, const struct dxr_flat_pa
 			m.best_shift = s;
 		}
 	}
-	m.flat = m.unshifted < p->unshifted_max || (m.best < p->residual_max && m.best < p->residual_ratio * m.unshifted);
+	dxr_flat_block_stats(left, right, m.best_shift, p, &m);
+	const double n = (double)m.blocks_informative;
+	if (m.blocks_informative < p->min_blocks) {
+		m.verdict = DXR_FLAT_VERDICT_NONE;
+	} else if (m.normalised >= p->depth_min ||
+	           (m.blocks_mismatched >= 2 && (double)m.blocks_mismatched >= p->depth_block_frac * n)) {
+		m.verdict = DXR_FLAT_VERDICT_DEPTH;
+	} else if (m.normalised < p->flat_max && (double)m.blocks_mismatched <= p->flat_block_frac * n) {
+		m.verdict = DXR_FLAT_VERDICT_FLAT;
+	} else {
+		m.verdict = DXR_FLAT_VERDICT_NONE;
+	}
+	m.flat = m.verdict == DXR_FLAT_VERDICT_FLAT;
 	return m;
 }
 
 struct dxr_flat_state
 {
-	uint32_t flat_streak;  //!< consecutive flat probes
-	uint32_t depth_streak; //!< consecutive probes that saw depth
+	uint32_t flat_streak;  //!< flat probes with no depth probe in between
+	uint32_t depth_streak; //!< depth probes with no flat probe in between
 	int display_2d;        //!< the state last COMMITTED (the request succeeded)
+	uint32_t none_streak;  //!< consecutive probes without a verdict
 };
 
 /*!
- * Feed one probe verdict. Returns the state the display should be in now:
- * 1 = 2D, 0 = 3D. When it differs from state->display_2d the caller requests
- * that mode and, once the request succeeded, records it with
+ * Feed one probe verdict (DXR_FLAT_VERDICT_*; a caller with two outcomes
+ * passes 1 for flat and 0 for depth, as before). Returns the state the display
+ * should be in now: 1 = 2D, 0 = 3D. When it differs from state->display_2d the
+ * caller requests that mode and, once the request succeeded, records it with
  * dxr_flat_commit; a failed request is simply retried on the next probe.
+ * DXR_FLAT_VERDICT_NONE never asks for a change.
  */
 static inline int
-dxr_flat_update(struct dxr_flat_state *s, int flat, const struct dxr_flat_params *p)
+dxr_flat_update(struct dxr_flat_state *s, int verdict, const struct dxr_flat_params *p)
 {
+	if (verdict == DXR_FLAT_VERDICT_NONE) {
+		if (++s->none_streak >= p->hold_probes) {
+			s->flat_streak = 0;
+			s->depth_streak = 0;
+		}
+		return s->display_2d;
+	}
+	const int flat = verdict == DXR_FLAT_VERDICT_FLAT;
+	s->none_streak = 0;
 	s->flat_streak = flat ? s->flat_streak + 1 : 0;
 	s->depth_streak = flat ? 0 : s->depth_streak + 1;
 	return s->display_2d ? (s->depth_streak < p->leave_probes) : (s->flat_streak >= p->enter_probes);

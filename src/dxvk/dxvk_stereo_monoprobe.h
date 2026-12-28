@@ -90,6 +90,8 @@ namespace dxvk {
     };
 
     constexpr static uint32_t     LumaCount  = 2u * DXR_FLAT_CELLS;
+    /// An eye with no cell above this luma (0..255) is black
+    constexpr static float        DarkCellMax = 6.0f;
     constexpr static VkDeviceSize BufferSize = LumaCount * sizeof(float);
 
     struct Slot {

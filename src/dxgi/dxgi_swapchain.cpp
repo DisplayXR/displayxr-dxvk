@@ -852,6 +852,16 @@ namespace dxvk {
     if (!pOutput)
       return DXGI_ERROR_INVALID_CALL;
     
+    // Stereo fork: with d3d11.stereoXrDisplayModeScale the listed modes
+    // are render sizes, not modes to switch the display to. A 3D panel
+    // only weaves in its own mode, and the OpenXR runtime presents into
+    // the window at the desktop size whatever the back buffer's size is.
+    if (m_factory->GetOptions()->stereoXrDisplayModeScale > 0.0f) {
+      Logger::info(str::format("DXGI: stereo: display mode ", pDisplayMode->Width, "x", pDisplayMode->Height,
+        " asked for, display left in its desktop mode (d3d11.stereoXrDisplayModeScale)"));
+      return S_OK;
+    }
+
     // Find a mode that the output supports
     DXGI_OUTPUT_DESC outputDesc;
     pOutput->GetDesc(&outputDesc);
