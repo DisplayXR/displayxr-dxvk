@@ -68,6 +68,13 @@ namespace dxvk {
     /// of a nearness percentile and the dominant clump, followed in the
     /// frame's normalised depth range.
     Subject       = 1u,
+    /// The plane through the scene: one third of the scene's disparity
+    /// range in front of the screen, two thirds behind. The scene's ends
+    /// are the centre-weighted 5th and 95th percentile of nearness; the
+    /// plane's nearness is (2 * near + far) / 3. Followed like the
+    /// stereographer rule. The depth placement guideline of the runtime
+    /// (docs/guides/depth-and-convergence.md, sections 2 and 5).
+    Thirds        = 2u,
   };
 
 

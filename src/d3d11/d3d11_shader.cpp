@@ -369,6 +369,11 @@ namespace dxvk {
         ir::ScalarType::eU32, applyShift, builder.makeConstant(8u)));
       auto back = builder.addBefore(ref, ir::Op::INe(
         ir::ScalarType::eBool, backBit, builder.makeConstant(0u)));
+      // bit 4 = the draw's submitted depth is pinned to the far value
+      auto farBit = builder.addBefore(ref, ir::Op::IAnd(
+        ir::ScalarType::eU32, applyShift, builder.makeConstant(16u)));
+      auto farPinned = builder.addBefore(ref, ir::Op::INe(
+        ir::ScalarType::eBool, farBit, builder.makeConstant(0u)));
       applyShift = builder.addBefore(ref, ir::Op::IAnd(
         ir::ScalarType::eU32, applyShift, builder.makeConstant(1u)));
       auto apply = builder.addBefore(ref, ir::Op::INe(
@@ -507,6 +512,18 @@ namespace dxvk {
         ir::ScalarType::eBool, apply, follow));
       back = builder.addBefore(ref, ir::Op::BAnd(
         ir::ScalarType::eBool, back, aboutPlane));
+
+      // Far-pinned draws: the game submits the far plane for every pixel,
+      // so the draw is infinitely far whatever w its vertices carry. It
+      // gets the offset of infinity under the current plane and strength,
+      // sep * w: the floor above with the far end at infinity (ratio 0).
+      // The context sets the bit only where the offset is about w_c.
+      farPinned = builder.addBefore(ref, ir::Op::BAnd(
+        ir::ScalarType::eBool, farPinned, isPerspective));
+      backRatio = builder.addBefore(ref, ir::Op::Select(
+        ir::ScalarType::eF32, farPinned, builder.makeConstant(0.0f), backRatio));
+      back = builder.addBefore(ref, ir::Op::BOr(
+        ir::ScalarType::eBool, back, farPinned));
 
       auto gap = builder.addBefore(ref, ir::Op::FMul(
         ir::ScalarType::eF32, backRatio, w));

@@ -37,7 +37,8 @@ namespace dxvk {
       // Bit 3: background draw, where the offset is about the plane
       pushData.applyShift = (geometry && !cbShiftStage ? 1u : 0u) | (eye << 1u)
         | (followDepth ? 4u : 0u)
-        | (geometry && background && (!cbShiftStage || followDepth) ? 8u : 0u);
+        | (geometry && background && (!cbShiftStage || followDepth) ? 8u : 0u)
+        | (geometry && infinity && (!cbShiftStage || followDepth || params.mode == 0u) ? 16u : 0u);
 
       ctx->pushData(shiftStage, 0, sizeof(pushData), &pushData);
 
@@ -81,6 +82,9 @@ namespace dxvk {
 
           if (background && (pushData.applyShift & 5u))
             pushData.applyShift |= 8u;
+
+          if (infinity && ((pushData.applyShift & 5u) || params.mode == 0u))
+            pushData.applyShift |= 16u;
 
           ctx->pushData(shiftStage, 0, sizeof(pushData), &pushData);
         }
@@ -4220,7 +4224,8 @@ namespace dxvk {
             ", view buffer + depth ", m_stereoLayerPaths[1],
             ", view buffer alone ", m_stereoLayerPaths[2],
             ", background draws ", m_stereoLayerPaths[3],
-            ", overlay draws ", m_stereoLayerPaths[4]));
+            ", overlay draws ", m_stereoLayerPaths[4],
+            ", far-pinned draws ", m_stereoLayerPaths[5]));
         }
 
         for (auto& n : m_stereoLayerPaths)
@@ -4232,6 +4237,24 @@ namespace dxvk {
       m_stereoLayer = 0u;
       m_stereoLayerDrawsSince = 0u;
       m_stereoPickDrawn = false;
+      m_stereoLayerRun = -1;
+
+      { static const bool runCycle = env::getEnvVar("DXVK_STEREO_LAYER_MUTE") == "runs";
+
+        if (unlikely(runCycle)) {
+          static const auto t0 = dxvk::high_resolution_clock::now();
+          auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+            dxvk::high_resolution_clock::now() - t0).count();
+          // 15 s each: runs 1, 2, 3, none, 0
+          static const int32_t order[5] = { 1, 2, 3, -1, 0 };
+          int32_t run = seconds < 30 ? -1 : order[((seconds - 30) / 15) % 5];
+
+          if (run != m_stereoDiagRun) {
+            m_stereoDiagRun = run;
+            Logger::info(str::format("D3D11: stereo: no eye offset for non-writing run ", run, " at ", seconds, " s"));
+          }
+        }
+      }
 
       // Diagnostic, DXVK_STEREO_LAYER_MUTE=funcs: every 15 s the background
       // rule is given to the non-writing draws of the scene pass with
@@ -4538,6 +4561,17 @@ namespace dxvk {
 
     State.background = geometry && m_stereoDrawBackground
       && m_parent->GetOptions()->stereoBackgroundBehind;
+
+    // Wins over the background floor: the game's own depth says where
+    // the draw is. (An overlay pass is no geometry pass any more here.)
+    State.infinity = geometry && m_stereoDrawInfinity
+      && m_parent->GetOptions()->stereoFarPinnedAtInfinity;
+
+    if (State.infinity)
+      State.background = false;
+
+    if (unlikely(m_stereoLayerLog) && State.infinity)
+      m_stereoLayerPaths[5] += 1u;
 
     if (unlikely(m_stereoLayerLog) && geometry) {
       m_stereoLayerPaths[State.cbShiftStage ? (State.cbPlane > 0.0f ? 1u : 2u) : 0u] += 1u;

@@ -443,7 +443,7 @@ namespace dxvk {
       }
     }
 
-    if (m_rule == DxvkStereoPlaneRule::Stereographer) {
+    if (m_rule != DxvkStereoPlaneRule::Subject) {
       measureStereographer(blocks);
       m_lastMeasureNs = nowNs;
       return;
@@ -547,6 +547,21 @@ namespace dxvk {
     float qPlane = nearestShare(planeShare);
     m_nearQ = nearestShare(NearShare);
     m_farQ  = nearestShare(FarShare);
+
+    if (m_rule == DxvkStereoPlaneRule::Thirds) {
+      // The depth placement guideline: the plane goes through the scene,
+      // one third of its depth in front of the screen and two thirds
+      // behind, the depth taken between the 5th and the 95th percentile.
+      // The split is made in nearness, which disparity is linear in, so
+      // the 1 : 2 holds on the screen whatever the scene's depth (in
+      // distance it holds only for a compact subject).
+      constexpr double ThirdsNear = 0.05;
+      constexpr double ThirdsFar  = 0.95;
+
+      m_nearQ = nearestShare(ThirdsNear);
+      m_farQ  = nearestShare(ThirdsFar);
+      qPlane  = (2.0f * m_nearQ + m_farQ) / 3.0f;
+    }
     f.share = float(m_weighted.size()) / float(BlockCount);
 
     if (!(qPlane > 0.0f)) {
@@ -682,7 +697,7 @@ namespace dxvk {
     stats.measurements  = m_filter.measurements;
     stats.held          = m_filter.held;
 
-    if (m_rule == DxvkStereoPlaneRule::Stereographer) {
+    if (m_rule != DxvkStereoPlaneRule::Subject) {
       locked = stepStereographer(now, plane);
 
       // h is for the log only here: where the plane sits in the frame's range

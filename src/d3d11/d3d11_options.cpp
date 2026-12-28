@@ -102,12 +102,13 @@ namespace dxvk {
     this->stereoViewCbFollowDepth = config.getOption<bool>("d3d11.stereoViewCbFollowDepth", true);
     this->stereoBackgroundBehind  = config.getOption<bool>("d3d11.stereoBackgroundBehind", true);
     this->stereoOverlayPasses     = config.getOption<bool>("d3d11.stereoOverlayPasses", true);
+    this->stereoFarPinnedAtInfinity = config.getOption<bool>("d3d11.stereoFarPinnedAtInfinity", true);
     this->stereoViewCbScreen    = config.getOption<bool>("d3d11.stereoViewCbScreen", true);
     this->stereoViewCbScreenSpot = config.getOption<bool>("d3d11.stereoViewCbScreenSpot", true);
     this->stereoViewCbStructure = config.getOption<bool>("d3d11.stereoViewCbStructure", false);
     this->stereoVertical = config.getOption<bool>("d3d11.stereoVertical", true);
     this->stereoComfort         = config.getOption<bool>("d3d11.stereoComfort", true);
-    this->stereoComfortZone     = config.getOption<std::string>("d3d11.stereoComfortZone", "percival");
+    this->stereoComfortZone     = config.getOption<std::string>("d3d11.stereoComfortZone", "runtime");
     this->stereoXrForceIpc      = config.getOption<bool>("d3d11.stereoXrForceIpc", true);
 
     // Default is "all": every geometry draw is rendered as two mono per-eye
@@ -141,11 +142,16 @@ namespace dxvk {
     this->stereoAutoConvergence       = config.getOption<bool>("d3d11.stereoAutoConvergence", true);
     this->stereoAutoConvFallback      = config.getOption<float>("d3d11.stereoAutoConvFallback", 2.0f);
     std::string stereoAutoConvRule = str::tolower(
-      config.getOption<std::string>("d3d11.stereoAutoConvRule", "stereographer"));
+      config.getOption<std::string>("d3d11.stereoAutoConvRule", "thirds"));
+
+    // An unset string option reads as empty, whatever the fallback says
+    if (stereoAutoConvRule.empty())
+      stereoAutoConvRule = "thirds";
 
     this->stereoAutoConvSubject = stereoAutoConvRule == "subject";
+    this->stereoAutoConvThirds  = stereoAutoConvRule == "thirds";
 
-    if (!this->stereoAutoConvSubject && stereoAutoConvRule != "stereographer")
+    if (!this->stereoAutoConvSubject && !this->stereoAutoConvThirds && stereoAutoConvRule != "stereographer")
       Logger::warn(str::format("Unknown value for d3d11.stereoAutoConvRule option: ", stereoAutoConvRule));
 
     // Each rule keeps its own defaults: the presenter's for the
@@ -242,7 +248,7 @@ namespace dxvk {
 
     // String options come back empty when unset
     if (this->stereoComfortZone.empty())
-      this->stereoComfortZone = "percival";
+      this->stereoComfortZone = "runtime";
 
     std::string stereoComfortZoneEnv = env::getEnvVar("DXVK_STEREO_COMFORT_ZONE");
     if (!stereoComfortZoneEnv.empty())

@@ -619,7 +619,9 @@ namespace dxvk {
       m_stereoAutoConv = std::make_shared<DxvkStereoAutoConv>(m_device);
       m_stereoAutoConv->setPlaneRule(options->stereoAutoConvSubject
         ? DxvkStereoPlaneRule::Subject
-        : DxvkStereoPlaneRule::Stereographer);
+        : options->stereoAutoConvThirds
+          ? DxvkStereoPlaneRule::Thirds
+          : DxvkStereoPlaneRule::Stereographer);
 
       u_lift_autoconv_params& est = m_stereoAutoConv->estimatorParams();
       est.percentile     = options->stereoAutoConvPercentile;
@@ -693,7 +695,8 @@ namespace dxvk {
         ? str::format(", ", options->stereoUnitsPerMeter, " units/m") : std::string(),
       m_stereoAutoConv != nullptr
         ? str::format(", ", options->stereoAutoConvRateHz, " Hz, ",
-            options->stereoAutoConvSubject ? "subject rule" : "stereographer rule",
+            options->stereoAutoConvSubject ? "subject rule"
+              : options->stereoAutoConvThirds ? "thirds rule (p5..p95, 1/3 in front)" : "stereographer rule",
             ", p", options->stereoAutoConvPercentile,
             ", tau ", options->stereoAutoConvTau, " / ", options->stereoAutoConvTauCut, " s",
             options->stereoAutoConvSubject

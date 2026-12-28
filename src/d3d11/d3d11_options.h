@@ -276,6 +276,14 @@ namespace dxvk {
     /// logo or a 3D menu on a camera of its own).
     bool stereoOverlayPasses = true;
 
+    /// A draw whose submitted depth is pinned to the far value is at
+    /// infinity. Detected: a viewport depth range of one value equal to
+    /// the scene depth's clear value. (Clip z at the far plane needs no
+    /// option: the offset follows the depth value.) Such a draw gets the
+    /// eye offset of geometry at infinite distance under the current
+    /// plane and strength, whatever w its vertices carry.
+    bool stereoFarPinnedAtInfinity = true;
+
     /// Option A, screen-space matrices: also patch, in any constant buffer,
     /// matrices that take this view's screen position (x*w, y*w, w, 1) to an
     /// orthogonally-scaled affine space, i.e. ScreenToTranslatedWorld times a
@@ -320,12 +328,12 @@ namespace dxvk {
     /// Env: DXVK_STEREO_COMFORT=0/1 overrides d3d11.stereoComfort.
     bool stereoComfort = true;
 
-    /// The comfort zone asked of the runtime: "percival" (1/3 D each side,
-    /// the default for games: moving content tolerates less than the still
-    /// scenes the runtime's own default is tuned for), "shibata" (more
-    /// depth), "runtime" (the runtime's configured zone) or a number of
-    /// diopters. Env: DXVK_STEREO_COMFORT_ZONE overrides it.
-    std::string stereoComfortZone = "percival";
+    /// The comfort zone asked of the runtime: "runtime" (the runtime's
+    /// configured zone, the outer limit the depth placement guideline
+    /// names; the default), "shibata", "percival" (1/3 D each side) or a
+    /// number of diopters. The zone is a ceiling, per side: it never
+    /// moves the screen plane. Env: DXVK_STEREO_COMFORT_ZONE overrides it.
+    std::string stereoComfortZone = "runtime";
 
     /// Native Windows: put the OpenXR runtime in IPC mode (XRT_FORCE_MODE=ipc in this
     /// process before the runtime loads). The runtime's in-process compositor cannot
@@ -389,6 +397,7 @@ namespace dxvk {
     /// subject: the runtime's u_lift_autoconv rule with all its options
     /// (defaults then: percentile 80, tau 1.0, tau after a cut 0.05).
     bool     stereoAutoConvSubject       = false;
+    bool     stereoAutoConvThirds        = true;
 
     /// Estimator tunables (§1, §6); see D3D11Options::stereoAutoConvGridW.
     float    stereoAutoConvPercentile    = 78.0f;  ///< nearness percentile the plane sits at
